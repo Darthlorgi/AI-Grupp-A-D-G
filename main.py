@@ -1,6 +1,7 @@
 ﻿from openai import OpenAI
 
-# Skapa en OpenAI-kompatibel klient som pratar med lokal Ollama
+# Skapar en klient som använder OpenAI-SDK:t mot en lokal Ollama-server.
+# base_url pekar på Ollamans lokala API; api_key krävs av SDK:t men ignoreras av Ollama.
 client = OpenAI(
     base_url="http://localhost:11434/v1",
     api_key="ollama",
@@ -8,7 +9,7 @@ client = OpenAI(
 
 print("--- AI DUNGEON MASTER ---")
 
-# 0. Settings: Välj antal spelare och samla in namn
+# 0. Spelarinställningar: validerar att antalet spelare är ett heltal mellan 1 och 6.
 while True:
     try:
         num_players = int(input("How many players are playing? (1-6): "))
@@ -18,21 +19,20 @@ while True:
     except ValueError:
         print("Please enter a valid number.")
 
-# Samla in namn för varje spelare i en lista
+# Samlar in spelarnamn i en lista; tom inmatning får ett standardnamn.
 player_names = []
 for i in range(1, num_players + 1):
     name = input(f"Enter name for Player {i}: ").strip()
-    # Ge ett standardnamn om spelaren bara trycker Enter
     if not name:
         name = f"Player {i}"
     player_names.append(name)
 
-# Slå ihop listan till en läsbar sträng, t.ex. "Anna, Erik, Sara"
+# Formaterar listan till en kommaseparerad sträng för prompten och utskriften.
 party_list = ", ".join(player_names)
 
 print(f"\nStarting adventure for {party_list}!\n(Type 'quit' to exit)\n")
 
-# 1. Definiera rollen och lägg in spelarnas namn i reglerna
+# 1. Systemprompt: styr DM:s roll, stil, regler och hur spelarna ska tilltalas.
 system_prompt = f"""
 You are an imaginative and fair Dungeon Master running a text-based fantasy RPG.
 There are {num_players} player(s) in this party: {party_list}.
@@ -41,25 +41,27 @@ There are {num_players} player(s) in this party: {party_list}.
 - Track each player's health, inventory, and choices logically.
 - End every turn by asking "What do you do?" without deciding the players' actions for them.
 - Keep pacing snappy and engaging.
+- Do NOT provide a list of choices or numbered options.
 """
 
-# 2. Samtalshistorik (minne)
+# 2. Samtalshistorik: lagrar roller (system/user/assistant) så modellen har kontext.
 messages = [
     {"role": "system", "content": system_prompt},
-    {"role": "user", "content": f"Start a new fantasy adventure for our party: {party_list}."}
+    {"role": "user", "content": f"Start a new fantasy adventure for our party: {party_list}."},
 ]
 
-# 3. Huvudloop för spelet
+# 3. Huvudloop: kör turerna tills spelaren skriver "quit" eller "exit".
 while True:
     print("DM: ", end="", flush=True)
 
-    # Begär ett strömmande svar från den lokala modellen
+    # Startar ett strömmande anrop till den lokala modellen llama3.2:1b.
     stream = client.chat.completions.create(
         model="llama3.2:1b",
         messages=messages,
         stream=True,
     )
 
+    # Bygger upp hela svaret bit för bit samtidigt som det skrivs ut i terminalen.
     dm_reply = ""
     for chunk in stream:
         if chunk.choices[0].delta.content:
@@ -69,10 +71,10 @@ while True:
 
     print("\n")
 
-    # Spara DM:ns svar i historiken
+    # Lägger till DM:s fullständiga svar i historiken.
     messages.append({"role": "assistant", "content": dm_reply})
 
-    # Läs in spelarnas nästa drag
+    # Hämtar nästa drag och avslutar loopen vid quit/exit.
     player_action = input("Party: ")
     print()
 
@@ -80,5 +82,5 @@ while True:
         print("Adventure ended!")
         break
 
-    # Spara draget i historiken
+    # Sparar spelarens drag i historiken inför nästa anrop.
     messages.append({"role": "user", "content": player_action})
