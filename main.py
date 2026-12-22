@@ -82,4 +82,3 @@ while True:
 
     # Spara draget i historiken
     messages.append({"role": "user", "content": player_action})
-    
