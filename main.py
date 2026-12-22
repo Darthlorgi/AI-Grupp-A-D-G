@@ -29,7 +29,7 @@ while True:
 
     # Stream the DM's response word-by-word
     stream = client.chat.completions.create(
-        model="llama3.2",
+        model="llama3.2:1b",
         messages=messages,
         stream=True,
     )
