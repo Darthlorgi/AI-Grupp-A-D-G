@@ -1,33 +1,59 @@
 ﻿from openai import OpenAI
 
+# Skapa en OpenAI-kompatibel klient som pratar med lokal Ollama
 client = OpenAI(
     base_url="http://localhost:11434/v1",
     api_key="ollama",
 )
 
-# 1. Set the Dungeon Master persona and rules
-system_prompt = """
+print("--- AI DUNGEON MASTER ---")
+
+# 0. Settings: Välj antal spelare och samla in namn
+while True:
+    try:
+        num_players = int(input("How many players are playing? (1-6): "))
+        if 1 <= num_players <= 6:
+            break
+        print("Please enter a number between 1 and 6.")
+    except ValueError:
+        print("Please enter a valid number.")
+
+# Samla in namn för varje spelare i en lista
+player_names = []
+for i in range(1, num_players + 1):
+    name = input(f"Enter name for Player {i}: ").strip()
+    # Ge ett standardnamn om spelaren bara trycker Enter
+    if not name:
+        name = f"Player {i}"
+    player_names.append(name)
+
+# Slå ihop listan till en läsbar sträng, t.ex. "Anna, Erik, Sara"
+party_list = ", ".join(player_names)
+
+print(f"\nStarting adventure for {party_list}!\n(Type 'quit' to exit)\n")
+
+# 1. Definiera rollen och lägg in spelarnas namn i reglerna
+system_prompt = f"""
 You are an imaginative and fair Dungeon Master running a text-based fantasy RPG.
+There are {num_players} player(s) in this party: {party_list}.
+- Address the players by their names when relevant.
 - Describe the setting, atmosphere, and immediate situation vividly in 1-2 short paragraphs.
-- Track the player's health, inventory, and choices logically.
-- End every turn by asking "What do you do?" without deciding the player's actions for them.
+- Track each player's health, inventory, and choices logically.
+- End every turn by asking "What do you do?" without deciding the players' actions for them.
 - Keep pacing snappy and engaging.
 """
 
-# 2. Store conversation history so the DM remembers the adventure
+# 2. Samtalshistorik (minne)
 messages = [
     {"role": "system", "content": system_prompt},
-    {"role": "user", "content": "Start a new fantasy adventure for me."}
+    {"role": "user", "content": f"Start a new fantasy adventure for our party: {party_list}."}
 ]
 
-print("--- AI DUNGEON MASTER ---")
-print("(Type 'quit' to exit)\n")
-
-# 3. Main game loop
+# 3. Huvudloop för spelet
 while True:
     print("DM: ", end="", flush=True)
 
-    # Stream the DM's response word-by-word
+    # Begär ett strömmande svar från den lokala modellen
     stream = client.chat.completions.create(
         model="llama3.2:1b",
         messages=messages,
@@ -43,16 +69,17 @@ while True:
 
     print("\n")
 
-    # Save the DM's response to memory
+    # Spara DM:ns svar i historiken
     messages.append({"role": "assistant", "content": dm_reply})
 
-    # Get your next move in the PyCharm Run console
-    player_action = input("You: ")
+    # Läs in spelarnas nästa drag
+    player_action = input("Party: ")
     print()
 
     if player_action.strip().lower() in ["quit", "exit"]:
         print("Adventure ended!")
         break
 
-    # Save your move to memory
+    # Spara draget i historiken
     messages.append({"role": "user", "content": player_action})
+    
