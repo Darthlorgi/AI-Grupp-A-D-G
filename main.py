@@ -1,31 +1,25 @@
-﻿from openai import OpenAI
-
-# Skapa en OpenAI-kompatibel klient som pratar med lokal Ollama
-client = OpenAI(
-    base_url="http://localhost:11434/v1",
-    api_key="ollama",
-)
+﻿import ollama
 
 print("--- AI DUNGEON MASTER ---")
 
 # 0. Settings: Välj antal spelare och samla in namn
 while True:
-    try:
-        num_players = int(input("How many players are playing? (1-6): "))
-        if 1 <= num_players <= 6:
-            break
-        print("Please enter a number between 1 and 6.")
-    except ValueError:
-        print("Please enter a valid number.")
+  try:
+    num_players = int(input("How many players are playing? (1-6): "))
+    if 1 <= num_players <= 6:
+      break
+    print("Please enter a number between 1 and 6.")
+  except ValueError:
+    print("Please enter a valid number.")
 
 # Samla in namn för varje spelare i en lista
 player_names = []
 for i in range(1, num_players + 1):
-    name = input(f"Enter name for Player {i}: ").strip()
-    # Ge ett standardnamn om spelaren bara trycker Enter
-    if not name:
-        name = f"Player {i}"
-    player_names.append(name)
+  name = input(f"Enter name for Player {i}: ").strip()
+  # Ge ett standardnamn om spelaren bara trycker Enter
+  if not name:
+    name = f"Player {i}"
+  player_names.append(name)
 
 # Slå ihop listan till en läsbar sträng, t.ex. "Anna, Erik, Sara"
 party_list = ", ".join(player_names)
@@ -46,39 +40,41 @@ There are {num_players} player(s) in this party: {party_list}.
 # 2. Samtalshistorik (minne)
 messages = [
     {"role": "system", "content": system_prompt},
-    {"role": "user", "content": f"Start a new fantasy adventure for our party: {party_list}."}
+    {
+        "role": "user",
+        "content": f"Start a new fantasy adventure for our party: {party_list}.",
+    },
 ]
 
 # 3. Huvudloop för spelet
 while True:
-    print("DM: ", end="", flush=True)
+  print("DM: ", end="", flush=True)
 
-    # Begär ett strömmande svar från den lokala modellen
-    stream = client.chat.completions.create(
-        model="llama3.2:1b",
-        messages=messages,
-        stream=True,
-    )
+  # Begär ett strömmande svar från lokal Ollama med Gemma
+  stream = ollama.chat(
+      model="gemma3",
+      messages=messages,
+      stream=True,
+  )
 
-    dm_reply = ""
-    for chunk in stream:
-        if chunk.choices[0].delta.content:
-            text = chunk.choices[0].delta.content
-            print(text, end="", flush=True)
-            dm_reply += text
+  dm_reply = ""
+  for chunk in stream:
+    text = chunk["message"]["content"]
+    print(text, end="", flush=True)
+    dm_reply += text
 
-    print("\n")
+  print("\n")
 
-    # Spara DM:ns svar i historiken
-    messages.append({"role": "assistant", "content": dm_reply})
+  # Spara DM:ns svar i historiken
+  messages.append({"role": "assistant", "content": dm_reply})
 
-    # Läs in spelarnas nästa drag
-    player_action = input("Party: ")
-    print()
+  # Läs in spelarnas nästa drag
+  player_action = input("Party: ")
+  print()
 
-    if player_action.strip().lower() in ["quit", "exit"]:
-        print("Adventure ended!")
-        break
+  if player_action.strip().lower() in ["quit", "exit"]:
+    print("Adventure ended!")
+    break
 
-    # Spara draget i historiken
-    messages.append({"role": "user", "content": player_action})
+  # Spara draget i historiken
+  messages.append({"role": "user", "content": player_action})
