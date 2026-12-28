@@ -1,21 +1,16 @@
-﻿from openai import OpenAI
+﻿﻿from openai import OpenAI
 
-<<<<<<< HEAD
-# Skapar en OpenAI-kompatibel klient som ansluter till lokal Ollama.
-# api_key krävs av SDK:t men används inte av Ollama.
-=======
 # Skapar en klient som använder OpenAI-SDK:t mot en lokal Ollama-server.
 # base_url pekar på Ollamans lokala API; api_key krävs av SDK:t men ignoreras av Ollama.
+=======
+# Skapar en OpenAI-kompatibel klient som ansluter till lokal Ollama.
+# api_key krävs av SDK:t men används inte av Ollama.
 >>>>>>> Lorenzo
 client = OpenAI(
     base_url="http://localhost:11434/v1",
     api_key="ollama",
 )
 
-<<<<<<< HEAD
-# 1. Systemprompt: definierar DM:s roll, format, minneskrav och tempo för en spelare.
-system_prompt = """
-=======
 print("--- AI DUNGEON MASTER ---")
 
 # 0. Spelarinställningar: validerar att antalet spelare är ett heltal mellan 1 och 6.
@@ -43,6 +38,9 @@ print(f"\nStarting adventure for {party_list}!\n(Type 'quit' to exit)\n")
 
 # 1. Systemprompt: styr DM:s roll, stil, regler och hur spelarna ska tilltalas.
 system_prompt = f"""
+=======
+# 1. Systemprompt: definierar DM:s roll, format, minneskrav och tempo för en spelare.
+system_prompt = """
 >>>>>>> Lorenzo
 You are an imaginative and fair Dungeon Master running a text-based fantasy RPG.
 There are {num_players} player(s) in this party: {party_list}.
@@ -54,17 +52,15 @@ There are {num_players} player(s) in this party: {party_list}.
 - Do NOT provide a list of choices or numbered options.
 """
 
-<<<<<<< HEAD
 # 2. Samtalshistorik: startar med systemregler och en första användarprompt för att trigga introt.
 =======
-# 2. Samtalshistorik: lagrar roller (system/user/assistant) så modellen har kontext.
+# 2. Samtalshistorik: startar med systemregler och en första användarprompt för att trigga introt.
 >>>>>>> Lorenzo
 messages = [
     {"role": "system", "content": system_prompt},
     {"role": "user", "content": f"Start a new fantasy adventure for our party: {party_list}."},
 ]
 
-<<<<<<< HEAD
 # Skriver ut rubrik och avslutningsinstruktion i konsolen.
 print("--- AI DUNGEON MASTER ---")
 print("(Type 'quit' to exit)\n")
@@ -75,10 +71,9 @@ print("(Type 'quit' to exit)\n")
 while True:
     print("DM: ", end="", flush=True)
 
-<<<<<<< HEAD
-    # Begär ett strömmande svar från den lokala modellen llama3.2:1b.
-=======
     # Startar ett strömmande anrop till den lokala modellen llama3.2:1b.
+=======
+    # Begär ett strömmande svar från den lokala modellen llama3.2:1b.
 >>>>>>> Lorenzo
     stream = client.chat.completions.create(
         model="llama3.2:1b",
@@ -86,10 +81,9 @@ while True:
         stream=True,
     )
 
-<<<<<<< HEAD
-    # Bygger upp DM:s svar bit för bit och skriver ut varje del direkt.
-=======
     # Bygger upp hela svaret bit för bit samtidigt som det skrivs ut i terminalen.
+=======
+    # Bygger upp DM:s svar bit för bit och skriver ut varje del direkt.
 >>>>>>> Lorenzo
     dm_reply = ""
     for chunk in stream:
@@ -100,18 +94,17 @@ while True:
 
     print("\n")
 
-<<<<<<< HEAD
-    # Sparar DM:s fullständiga svar i historiken.
-    messages.append({"role": "assistant", "content": dm_reply})
-
-    # Läser in spelarens nästa drag (t.ex. i PyCharms Run-konsol).
-    player_action = input("You: ")
-=======
     # Lägger till DM:s fullständiga svar i historiken.
     messages.append({"role": "assistant", "content": dm_reply})
 
     # Hämtar nästa drag och avslutar loopen vid quit/exit.
     player_action = input("Party: ")
+=======
+    # Sparar DM:s fullständiga svar i historiken.
+    messages.append({"role": "assistant", "content": dm_reply})
+
+    # Läser in spelarens nästa drag (t.ex. i PyCharms Run-konsol).
+    player_action = input("You: ")
 >>>>>>> Lorenzo
     print()
 
@@ -120,9 +113,8 @@ while True:
         print("Adventure ended!")
         break
 
-<<<<<<< HEAD
-    # Sparar spelarens drag i historiken inför nästa tur.
-=======
     # Sparar spelarens drag i historiken inför nästa anrop.
+=======
+    # Sparar spelarens drag i historiken inför nästa tur.
 >>>>>>> Lorenzo
     messages.append({"role": "user", "content": player_action})
