@@ -1,4 +1,4 @@
-﻿import threading
+﻿﻿import threading
 import customtkinter as ctk
 import torch
 from diffusers import AutoPipelineForText2Image
