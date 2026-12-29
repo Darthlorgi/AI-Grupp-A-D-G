@@ -15,33 +15,32 @@ from diffusers import (
 )
 from openai import OpenAI
 
-# 1. Connect to local Ollama
-# With 24GB VRAM on your RTX 4090, keep UNLOAD_LLM_AFTER_TURN = False so both models stay in VRAM
-client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")
-MODEL_NAME = "llama3.2"
-UNLOAD_LLM_AFTER_TURN = False
-MAX_HISTORY_MESSAGES = 24
+# 1. Connect to local Ollama (configurable via environment variables)
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+MODEL_NAME = os.getenv("OLLAMA_MODEL", "llama3.2")
+UNLOAD_LLM_AFTER_TURN = os.getenv("UNLOAD_LLM_AFTER_TURN", "auto").lower()
+
+client = OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama")
+MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "12"))
 MAX_CHAPTERS = 5
 
 # Display size inside the window
-IMG_WIDTH = 640
-IMG_HEIGHT = 480
+IMG_WIDTH = 560
+IMG_HEIGHT = 360
 
-# Single-image SD 1.5 settings
-GEN_WIDTH = 512
-GEN_HEIGHT = 384
-GUIDANCE_SCALE = 7.5
-NUM_INFERENCE_STEPS = 20
+# Faster / lower-VRAM SD 1.5 defaults (override via env vars if desired)
+GEN_WIDTH = int(os.getenv("GEN_WIDTH", "320"))
+GEN_HEIGHT = int(os.getenv("GEN_HEIGHT", "256"))
+GUIDANCE_SCALE = float(os.getenv("GUIDANCE_SCALE", "6.5"))
+NUM_INFERENCE_STEPS = int(os.getenv("NUM_INFERENCE_STEPS", "10"))
 
 # SD 1.5 Clean Base Model & VAE Settings
 SD15_MODEL_ID = "SG161222/Realistic_Vision_V5.1_noVAE"
 VAE_MODEL_ID = "stabilityai/sd-vae-ft-mse"
 
 STYLE_ANCHOR = (
-    "Classic fantasy RPG sourcebook illustration, traditional oil painting, "
-    "wearing practical fantasy adventurer attire and gear, "
-    "rich brushwork, textured canvas, muted earth tones, "
-    "warm torchlight, dramatic lighting, rich textures, detailed brushwork: "
+    "Classic fantasy RPG oil painting, practical adventurer gear, "
+    "muted earth tones, warm torchlight, textured canvas: "
 )
 
 NEGATIVE_PROMPT = (
@@ -51,30 +50,92 @@ NEGATIVE_PROMPT = (
     "watermark, text, logo"
 )
 
-# 2. Load Clean Base SD 1.5 + VAE onto RTX 4090
-print("Loading VAE and clean base SD 1.5 onto RTX 4090...")
-torch.backends.cuda.matmul.allow_tf32 = True
 
-vae = AutoencoderKL.from_pretrained(VAE_MODEL_ID, torch_dtype=torch.float16)
+def detect_compute_config() -> tuple[str, torch.dtype, float | None, bool]:
+    """Select device, dtype, VRAM (GB), and whether low-VRAM mode should be active."""
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(0)
+        vram_gb = props.total_memory / (1024**3)
+        # TF32 is only supported on Ampere (SM 8.0) and newer GPUs, not GTX 1060 (SM 6.1)
+        if props.major >= 8:
+            torch.backends.cuda.matmul.allow_tf32 = True
+        low_vram = vram_gb <= 6.5
+        return "cuda", torch.float16, vram_gb, low_vram
 
-if hasattr(vae, "enable_slicing"):
-    vae.enable_slicing()
-if hasattr(vae, "enable_tiling"):
-    vae.enable_tiling()
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return "mps", torch.float32, None, True
 
-pipe = StableDiffusionPipeline.from_pretrained(
-    SD15_MODEL_ID,
-    vae=vae,
-    torch_dtype=torch.float16,
-).to("cuda")
+    return "cpu", torch.float32, None, True
 
-pipe.scheduler = DPMSolverMultistepScheduler.from_config(
-    pipe.scheduler.config,
-    use_karras_sigmas=True,
-    algorithm_type="dpmsolver++",
-)
 
-# 3. Lightweight D&D 5e World State + Fixed Chapters + Progress Clock
+DEVICE, TORCH_DTYPE, CUDA_VRAM_GB, LOW_VRAM_MODE = detect_compute_config()
+pipe = None
+pipe_lock = threading.Lock()
+state_lock = threading.Lock()
+
+
+def should_unload_llm_now(visuals_enabled: bool) -> bool:
+    """Decide whether Ollama should release the LLM from VRAM after a turn."""
+    if UNLOAD_LLM_AFTER_TURN in ("1", "true", "yes"):
+        return True
+    if UNLOAD_LLM_AFTER_TURN in ("0", "false", "no"):
+        return False
+    # In "auto" mode: free LLM VRAM when generating images on low-VRAM GPUs
+    return bool(visuals_enabled and LOW_VRAM_MODE)
+
+
+def get_sd_pipeline(status_callback=None) -> StableDiffusionPipeline:
+    """Lazily load and cache the SD 1.5 + VAE pipeline with memory optimizations."""
+    global pipe
+    with pipe_lock:
+        if pipe is not None:
+            return pipe
+
+        if status_callback:
+            msg = (
+                f"Loading image model ({DEVICE.upper()} low-VRAM mode)..."
+                if LOW_VRAM_MODE
+                else f"Loading image model ({DEVICE.upper()})..."
+            )
+            status_callback(msg)
+
+        vae = AutoencoderKL.from_pretrained(VAE_MODEL_ID, dtype=TORCH_DTYPE)
+        if hasattr(vae, "enable_slicing"):
+            vae.enable_slicing()
+        if LOW_VRAM_MODE and hasattr(vae, "enable_tiling"):
+            vae.enable_tiling()
+
+        loaded_pipe = StableDiffusionPipeline.from_pretrained(
+            SD15_MODEL_ID,
+            vae=vae,
+            dtype=TORCH_DTYPE,
+            safety_checker=None,
+            requires_safety_checker=False,
+        )
+        loaded_pipe.scheduler = DPMSolverMultistepScheduler.from_config(
+            loaded_pipe.scheduler.config,
+            use_karras_sigmas=True,
+            algorithm_type="dpmsolver++",
+        )
+
+        if hasattr(loaded_pipe, "enable_attention_slicing"):
+            loaded_pipe.enable_attention_slicing()
+
+        if DEVICE == "cuda":
+            if LOW_VRAM_MODE and hasattr(loaded_pipe, "enable_sequential_cpu_offload"):
+                loaded_pipe.enable_sequential_cpu_offload()
+            else:
+                loaded_pipe = loaded_pipe.to("cuda")
+        elif DEVICE == "mps":
+            loaded_pipe = loaded_pipe.to("mps")
+        else:
+            loaded_pipe = loaded_pipe.to("cpu")
+
+        pipe = loaded_pipe
+        return pipe
+
+
+# 2. Lightweight D&D 5e World State + Fixed Chapters + Progress Clock
 world_state = {
     "location": "Uncharted Start",
     "hp": "12/12",
@@ -109,33 +170,40 @@ def format_state_line(st: dict) -> str:
 
 
 def record_snapshot(reason: str) -> None:
-    snapshots.append(
-        {
-            "reason": reason,
-            "state": copy.deepcopy(world_state),
-            "messages": copy.deepcopy(messages),
-        }
-    )
-    if len(snapshots) > 20:
-        snapshots.pop(0)
+    with state_lock:
+        snapshots.append(
+            {
+                "reason": reason,
+                "state": copy.deepcopy(world_state),
+                "messages": copy.deepcopy(messages),
+            }
+        )
+        if len(snapshots) > 12:
+            snapshots.pop(0)
 
 
 def append_state_log(event: str) -> None:
-    state_history.append(
-        {
-            "ts": datetime.now().strftime("%H:%M:%S"),
-            "event": event,
-            "state": copy.deepcopy(world_state),
-        }
-    )
+    with state_lock:
+        state_history.append(
+            {
+                "ts": datetime.now().strftime("%H:%M:%S"),
+                "event": event,
+                "state": copy.deepcopy(world_state),
+            }
+        )
+        if len(state_history) > 100:
+            state_history.pop(0)
 
 
 def build_state_context() -> str:
-    ch = world_state["chapter"]
-    max_ch = world_state["max_chapters"]
-    at_clock_end = world_state["clock"] >= world_state["clock_max"]
+    with state_lock:
+        ch = world_state["chapter"]
+        max_ch = world_state["max_chapters"]
+        at_clock_end = world_state["clock"] >= world_state["clock_max"]
+        status = world_state["status"]
+        state_copy = copy.deepcopy(world_state)
 
-    if world_state["status"] == "completed":
+    if status == "completed":
         pacing_hint = (
             "The campaign is COMPLETED. Write a brief epilogue only if the player asks."
         )
@@ -162,7 +230,7 @@ def build_state_context() -> str:
 
     return (
         "CURRENT_WORLD_STATE (ground truth; obey unless an explicit in-story event changes it):\n"
-        + json.dumps(world_state, indent=2)
+        + json.dumps(state_copy, indent=2)
         + f"\nPACING_RULE: {pacing_hint}"
     )
 
@@ -175,14 +243,14 @@ You are the Dungeon Master running an original D&D 5th Edition text RPG.
 - Follow the chapter pacing rule: build tension across chapters, introduce real obstacles and trade-offs (not just free guided tours), and bring the story to a true ending in Chapter 5.
 - Write 2-3 rich, atmospheric paragraphs with concrete sensory details, distinct NPC voices, and clear stakes.
 - End EVERY reply with a [STATE] line and an [ACTION | ...] line.
-- For [ACTION | ...], write 14-22 purely visual words (no sound descriptions) depicting a medium shot with ONE subtle movement (breathing, turning head, wind blowing cloak, flickering torchlight) and clear environment details.
+- For [ACTION | ...], write 10-16 concise purely visual words (no sound descriptions) depicting a medium shot with ONE subtle movement and clear setting details.
 
 FORMAT:
 (2-3 paragraphs of story)
 What do you do?
 
 [STATE | Location: <current place> | HP: 12/12 | AC: 13 | Gold: 15 | Conditions: None | Inventory: Quarterstaff, Leather Armor, Explorer's Pack | Arc: <short chapter goal> | Status: active]
-[ACTION | Medium shot of a traveler in a dimly lit fantasy setting, wind gently moving their cloak while torchlight flickers across stone and wood.]
+[ACTION | Medium shot of a traveler in a dimly lit stone tavern, cloak shifting as torchlight flickers.]
 """
 
 messages = [
@@ -197,16 +265,18 @@ messages = [
 ]
 append_state_log("Initial state")
 
-# 4. Build the Desktop Window
+# 3. Build the Desktop Window
 ctk.set_appearance_mode("dark")
 app = ctk.CTk()
-app.title("D&D 5e AI Dungeon Master (RTX 4090 Clean Base Edition)")
-app.geometry("950x960")
+vram_label = f"{CUDA_VRAM_GB:.1f}GB" if CUDA_VRAM_GB is not None else DEVICE.upper()
+app.title(f"D&D 5e AI Dungeon Master ({DEVICE.upper()} · {vram_label})")
+app.geometry("900x700")
+app.minsize(700, 560)
 
 visual_enabled_var = tk.BooleanVar(value=False)
 
 image_container = ctk.CTkFrame(app, width=IMG_WIDTH, height=IMG_HEIGHT)
-image_container.pack(pady=10)
+image_container.pack(pady=(8, 4))
 image_container.pack_propagate(False)
 
 image_label = tk.Label(
@@ -214,20 +284,25 @@ image_label = tk.Label(
     text="Visuals off (check 'Visuals' below to generate scene pictures).",
     bg="#2b2b2b",
     fg="#e5e5e5",
-    font=("Segoe UI", 12),
+    font=("Segoe UI", 11),
 )
 image_label.pack(fill="both", expand=True)
 
 state_label = ctk.CTkLabel(
-    app, text=format_state_line(world_state), font=("Consolas", 11, "bold"), text_color="#e0b050"
+    app,
+    text=format_state_line(world_state),
+    font=("Consolas", 11, "bold"),
+    text_color="#e0b050",
+    wraplength=840,
 )
-state_label.pack(pady=5)
+state_label.pack(pady=(2, 4))
 
-story_box = ctk.CTkTextbox(app, width=880, height=270, font=("Georgia", 15), wrap="word")
-story_box.pack(pady=10)
-
+# Pack input_frame first at the bottom so controls stay visible even on smaller screens
 input_frame = ctk.CTkFrame(app)
-input_frame.pack(pady=10, fill="x", padx=35)
+input_frame.pack(side="bottom", pady=10, fill="x", padx=25)
+
+story_box = ctk.CTkTextbox(app, width=850, height=150, font=("Georgia", 14), wrap="word")
+story_box.pack(pady=(4, 4), fill="both", expand=True, padx=25)
 
 user_entry = ctk.CTkEntry(
     input_frame, placeholder_text="What do you say or do?", font=("Georgia", 14)
@@ -238,8 +313,46 @@ current_photo = None
 is_busy = False
 
 
+def preload_sd_in_background() -> None:
+    """Load the image pipeline when toggled on so it is ready before or during a turn."""
+    try:
+        def update_status(msg: str) -> None:
+            if not is_busy and visual_enabled_var.get() and app.winfo_exists():
+                app.after(0, lambda m=msg: image_label.configure(image="", text=m))
+
+        get_sd_pipeline(status_callback=update_status)
+
+        if not is_busy and visual_enabled_var.get() and app.winfo_exists():
+            hint = (
+                "Visuals ready (CPU image generation can be slow)."
+                if DEVICE == "cpu"
+                else "Visuals ready (send an action to generate a scene picture)."
+            )
+            app.after(0, lambda h=hint: image_label.configure(image="", text=h))
+    except Exception as exc:
+        err_text = str(exc)
+        if app.winfo_exists():
+            app.after(
+                0,
+                lambda e=err_text: image_label.configure(
+                    image="", text=f"Image model load error: {e}"
+                ),
+            )
+
+
 def on_visual_toggle() -> None:
-    if not visual_enabled_var.get() and not is_busy:
+    if is_busy:
+        return
+    if visual_enabled_var.get():
+        if pipe is None:
+            image_label.configure(image="", text="Loading image model...")
+            threading.Thread(target=preload_sd_in_background, daemon=True).start()
+        else:
+            image_label.configure(
+                image="",
+                text="Visuals on (send an action to generate a scene picture).",
+            )
+    else:
         image_label.configure(
             image="",
             text="Visuals off (check 'Visuals' below to generate scene pictures).",
@@ -258,87 +371,96 @@ def trim_messages() -> None:
 
 def sync_state_context() -> None:
     state_msg = {"role": "system", "content": build_state_context()}
-    if len(messages) >= 2 and messages[1].get("content", "").startswith("CURRENT_WORLD_STATE"):
-        messages[1] = state_msg
-    else:
-        messages.insert(1, state_msg)
+    with state_lock:
+        if len(messages) >= 2 and messages[1].get("content", "").startswith(
+            "CURRENT_WORLD_STATE"
+        ):
+            messages[1] = state_msg
+        else:
+            messages.insert(1, state_msg)
 
 
 def parse_and_update_state(state_line: str, beat_summary: str, is_opening: bool) -> str:
     """Parse [STATE | ...] fields while enforcing fixed chapter and clock progression."""
-    st = world_state
-    parsed_arc = None
-    parsed_status = None
+    with state_lock:
+        st = world_state
+        parsed_arc = None
+        parsed_status = None
 
-    if state_line:
-        body = state_line.strip()
-        if body.startswith("[STATE"):
-            body = body[6:].lstrip(" |:").rstrip("]").strip()
+        if state_line:
+            body = state_line.strip()
+            if body.startswith("[STATE"):
+                body = body[6:].lstrip(" |:").rstrip("]").strip()
 
-        for part in body.split("|"):
-            if ":" not in part:
-                continue
-            key, val = part.split(":", 1)
-            k = key.strip().lower()
-            v = val.strip()
-            if not v:
-                continue
+            for part in body.split("|"):
+                if ":" not in part:
+                    continue
+                key, val = part.split(":", 1)
+                k = key.strip().lower()
+                v = val.strip()
+                if not v:
+                    continue
 
-            if k == "location":
-                st["location"] = v
-            elif k == "hp":
-                st["hp"] = v
-            elif k == "ac":
-                m = re.search(r"\d+", v)
-                if m:
-                    st["ac"] = int(m.group(0))
-            elif k == "gold":
-                m = re.search(r"-?\d+", v)
-                if m:
-                    st["gold"] = max(0, int(m.group(0)))
-            elif k == "conditions":
-                if v.lower() == "none":
-                    st["conditions"] = []
-                else:
-                    st["conditions"] = [x.strip() for x in v.split(",") if x.strip()][:6]
-            elif k == "inventory":
-                if v.lower() == "none":
-                    st["inventory"] = []
-                else:
-                    items = [x.strip() for x in v.split(",") if x.strip()]
-                    if items:
-                        st["inventory"] = items[:12]
-            elif k == "arc":
-                arc_clean = re.sub(r"\s*\(\d+/\d+\)\s*$", "", v).strip()
-                if arc_clean:
-                    parsed_arc = arc_clean
-            elif k == "status":
-                parsed_status = v.lower()
+                if k == "location":
+                    st["location"] = v
+                elif k == "hp":
+                    st["hp"] = v
+                elif k == "ac":
+                    m = re.search(r"\d+", v)
+                    if m:
+                        st["ac"] = int(m.group(0))
+                elif k == "gold":
+                    m = re.search(r"-?\d+", v)
+                    if m:
+                        st["gold"] = max(0, int(m.group(0)))
+                elif k == "conditions":
+                    if v.lower() == "none":
+                        st["conditions"] = []
+                    else:
+                        st["conditions"] = [x.strip() for x in v.split(",") if x.strip()][:6]
+                elif k == "inventory":
+                    if v.lower() == "none":
+                        st["inventory"] = []
+                    else:
+                        items = [x.strip() for x in v.split(",") if x.strip()]
+                        if items:
+                            st["inventory"] = items[:12]
+                elif k == "arc":
+                    arc_clean = re.sub(r"\s*\(\d+/\d+\)\s*$", "", v).strip()
+                    if arc_clean:
+                        parsed_arc = arc_clean
+                elif k == "status":
+                    parsed_status = v.lower()
 
-    if not is_opening and st["status"] == "active":
-        st["clock"] += 1
+        if not is_opening and st["status"] == "active":
+            st["clock"] += 1
 
-    if parsed_arc:
-        st["arc"] = parsed_arc
+        if parsed_arc:
+            st["arc"] = parsed_arc
 
-    if st["status"] == "active" and st["clock"] >= st["clock_max"]:
-        if st["chapter"] >= st["max_chapters"]:
-            st["clock"] = st["clock_max"]
-            st["status"] = "completed"
-            st["last_beat"] = f"Campaign completed: {beat_summary[:100]}"
+        if st["status"] == "active" and st["clock"] >= st["clock_max"]:
+            if st["chapter"] >= st["max_chapters"]:
+                st["clock"] = st["clock_max"]
+                st["status"] = "completed"
+                st["last_beat"] = f"Campaign completed: {beat_summary[:100]}"
+            else:
+                st["chapter"] += 1
+                st["clock"] = 0
+                if not parsed_arc or parsed_arc == "Opening Hook":
+                    st["arc"] = f"Chapter {st['chapter']}"
+                st["last_beat"] = (
+                    f"Advanced to Chapter {st['chapter']}/{st['max_chapters']}: {beat_summary[:80]}"
+                )
         else:
-            st["chapter"] += 1
-            st["clock"] = 0
-            if not parsed_arc or parsed_arc == "Opening Hook":
-                st["arc"] = f"Chapter {st['chapter']}"
-            st["last_beat"] = f"Advanced to Chapter {st['chapter']}/{st['max_chapters']}: {beat_summary[:80]}"
-    else:
-        if parsed_status == "completed" and st["chapter"] >= st["max_chapters"]:
-            st["status"] = "completed"
-        st["last_beat"] = beat_summary[:120]
+            if parsed_status == "completed" and st["chapter"] >= st["max_chapters"]:
+                st["status"] = "completed"
+            st["last_beat"] = beat_summary[:120]
 
-    append_state_log(st["last_beat"])
-    return format_state_line(st)
+        log_event = st["last_beat"]
+        formatted = format_state_line(st)
+
+    append_state_log(log_event)
+    return formatted
 
 
 def set_controls_enabled(enabled: bool) -> None:
@@ -346,32 +468,39 @@ def set_controls_enabled(enabled: bool) -> None:
     user_entry.configure(state=state_str)
     send_btn.configure(state=state_str)
     visual_checkbox.configure(state=state_str)
-    undo_btn.configure(state="normal" if (enabled and snapshots) else "disabled")
+    with state_lock:
+        has_snapshots = bool(snapshots)
+    undo_btn.configure(state="normal" if (enabled and has_snapshots) else "disabled")
 
 
 def generate_turn(is_opening: bool = False):
     try:
         sync_state_context()
-        trim_messages()
+        with state_lock:
+            trim_messages()
+            req_messages = copy.deepcopy(messages)
 
-        extra_body = {"keep_alive": 0} if UNLOAD_LLM_AFTER_TURN else None
+        should_draw = bool(visual_enabled_var.get())
+        extra_body = {"keep_alive": 0} if should_unload_llm_now(should_draw) else None
+
         response = client.chat.completions.create(
             model=MODEL_NAME,
-            messages=messages,
+            messages=req_messages,
             temperature=0.75,
             frequency_penalty=0.4,
             presence_penalty=0.3,
             extra_body=extra_body,
         )
         full_reply = response.choices[0].message.content or ""
-        messages.append({"role": "assistant", "content": full_reply})
+        with state_lock:
+            messages.append({"role": "assistant", "content": full_reply})
 
         story_lines = []
         raw_state_line = ""
         parsed_action = None
         default_action = (
-            "Medium shot of a traveler in a dimly lit medieval fantasy setting, "
-            "warm torchlight flickering softly on stone and timber."
+            "Medium shot of a traveler in a dimly lit stone tavern, "
+            "cloak shifting as torchlight flickers."
         )
 
         for line in full_reply.splitlines():
@@ -379,14 +508,9 @@ def generate_turn(is_opening: bool = False):
             if stripped.startswith("[STATE"):
                 raw_state_line = stripped
             elif stripped.startswith("[ACTION") or stripped.startswith("[IMAGE"):
-                cleaned = (
-                    stripped.replace("[ACTION |", "")
-                    .replace("[ACTION:", "")
-                    .replace("[IMAGE |", "")
-                    .replace("[IMAGE:", "")
-                    .replace("]", "")
-                    .strip()
-                )
+                cleaned = re.sub(r"^\[(ACTION|IMAGE)\s*[:|]\s*", "", stripped)
+                if cleaned.endswith("]"):
+                    cleaned = cleaned[:-1].strip()
                 if cleaned:
                     parsed_action = cleaned
             else:
@@ -395,12 +519,14 @@ def generate_turn(is_opening: bool = False):
         clean_story = "\n".join(story_lines).strip()
         first_sentence = clean_story.split(".")[0].strip() if clean_story else "Turn updated."
         formatted_state = parse_and_update_state(raw_state_line, first_sentence, is_opening)
-        should_draw = bool(visual_enabled_var.get())
+
+        with state_lock:
+            is_completed = world_state["status"] == "completed"
 
         def apply_text_and_state():
             state_label.configure(text=formatted_state)
             story_box.insert("end", f"DM:\n{clean_story}\n\n" + "-" * 60 + "\n\n")
-            if world_state["status"] == "completed":
+            if is_completed:
                 story_box.insert("end", "[CAMPAIGN COMPLETE — Use Undo to replay the finale]\n\n")
             story_box.see("end")
             if not should_draw:
@@ -412,18 +538,28 @@ def generate_turn(is_opening: bool = False):
         app.after(0, apply_text_and_state)
 
         if should_draw:
+            def update_img_status(msg: str) -> None:
+                app.after(0, lambda m=msg: image_label.configure(image="", text=m))
+
+            sd_pipe = get_sd_pipeline(status_callback=update_img_status)
+            update_img_status("Generating picture...")
+
             raw_action = parsed_action or default_action
             image_prompt = f"{STYLE_ANCHOR}{raw_action}"
-            print(f"\n[SD 1.5 BASE PROMPT]: {image_prompt}\n")
+            print(f"\n[SD 1.5 PROMPT ({DEVICE})]: {image_prompt}\n")
 
-            pil_image = pipe(
-                prompt=image_prompt,
-                negative_prompt=NEGATIVE_PROMPT,
-                width=GEN_WIDTH,
-                height=GEN_HEIGHT,
-                num_inference_steps=NUM_INFERENCE_STEPS,
-                guidance_scale=GUIDANCE_SCALE,
-            ).images[0]
+            with torch.inference_mode():
+                pil_image = sd_pipe(
+                    prompt=image_prompt,
+                    negative_prompt=NEGATIVE_PROMPT,
+                    width=GEN_WIDTH,
+                    height=GEN_HEIGHT,
+                    num_inference_steps=NUM_INFERENCE_STEPS,
+                    guidance_scale=GUIDANCE_SCALE,
+                ).images[0]
+
+            if DEVICE == "cuda":
+                torch.cuda.empty_cache()
 
             resized = pil_image.resize((IMG_WIDTH, IMG_HEIGHT), Image.Resampling.LANCZOS)
 
@@ -456,17 +592,22 @@ def generate_turn(is_opening: bool = False):
 def undo_last_turn():
     """Rollback world_state and messages to the previous snapshot."""
     global world_state, messages, is_busy
-    if not snapshots or is_busy:
+    if is_busy:
         return
-    snap = snapshots.pop()
-    world_state = snap["state"]
-    messages[:] = snap["messages"]
-    append_state_log(f"Rolled back ({snap['reason']})")
+    with state_lock:
+        if not snapshots:
+            return
+        snap = snapshots.pop()
+        world_state = snap["state"]
+        messages[:] = snap["messages"]
+        reason = snap["reason"]
+        state_text = format_state_line(world_state)
 
-    state_label.configure(text=format_state_line(world_state))
+    append_state_log(f"Rolled back ({reason})")
+    state_label.configure(text=state_text)
     story_box.insert(
         "end",
-        f"[Rolled back state to before: {snap['reason']}]\n\n" + "-" * 60 + "\n\n",
+        f"[Rolled back state to before: {reason}]\n\n" + "-" * 60 + "\n\n",
     )
     story_box.see("end")
     set_controls_enabled(True)
@@ -490,7 +631,8 @@ def send_action(event=None):
     if visual_enabled_var.get():
         image_label.configure(image="", text="Generating picture...")
         image_label.image = None
-    messages.append({"role": "user", "content": action})
+    with state_lock:
+        messages.append({"role": "user", "content": action})
     threading.Thread(target=generate_turn, daemon=True).start()
 
 
@@ -516,4 +658,5 @@ user_entry.bind("<Return>", send_action)
 is_busy = True
 set_controls_enabled(False)
 threading.Thread(target=generate_turn, args=(True,), daemon=True).start()
+print(f"GUI starting on {DEVICE.upper()} ({vram_label})...")
 app.mainloop()
