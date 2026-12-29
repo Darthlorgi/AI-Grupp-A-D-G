@@ -1,94 +1,519 @@
-﻿﻿import threading
+﻿import copy
+from datetime import datetime
+import json
+import os
+import re
+import threading
+import tkinter as tk
 import customtkinter as ctk
+from PIL import Image, ImageTk
 import torch
-from diffusers import AutoPipelineForText2Image
+from diffusers import (
+    AutoencoderKL,
+    DPMSolverMultistepScheduler,
+    StableDiffusionPipeline,
+)
 from openai import OpenAI
 
 # 1. Connect to local Ollama
+# With 24GB VRAM on your RTX 4090, keep UNLOAD_LLM_AFTER_TURN = False so both models stay in VRAM
 client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")
 MODEL_NAME = "llama3.2"
+UNLOAD_LLM_AFTER_TURN = False
+MAX_HISTORY_MESSAGES = 24
+MAX_CHAPTERS = 5
 
-# 2. Load local SDXL-Turbo onto your RTX 4090
-print("Loading image generator onto RTX 4090 (first run downloads ~6GB)...")
-pipe = AutoPipelineForText2Image.from_pretrained(
-    "stabilityai/sdxl-turbo", torch_dtype=torch.float16, variant="fp16"
+# Display size inside the window
+IMG_WIDTH = 640
+IMG_HEIGHT = 480
+
+# Single-image SD 1.5 settings
+GEN_WIDTH = 512
+GEN_HEIGHT = 384
+GUIDANCE_SCALE = 7.5
+NUM_INFERENCE_STEPS = 20
+
+# SD 1.5 Clean Base Model & VAE Settings
+SD15_MODEL_ID = "SG161222/Realistic_Vision_V5.1_noVAE"
+VAE_MODEL_ID = "stabilityai/sd-vae-ft-mse"
+
+STYLE_ANCHOR = (
+    "Classic fantasy RPG sourcebook illustration, traditional oil painting, "
+    "wearing practical fantasy adventurer attire and gear, "
+    "rich brushwork, textured canvas, muted earth tones, "
+    "warm torchlight, dramatic lighting, rich textures, detailed brushwork: "
+)
+
+NEGATIVE_PROMPT = (
+    "nude, nudity, naked, topless, shirtless, "
+    "deformed face, extra limbs, mutated hands, bad anatomy, "
+    "extra fingers, fused fingers, missing fingers, "
+    "watermark, text, logo"
+)
+
+# 2. Load Clean Base SD 1.5 + VAE onto RTX 4090
+print("Loading VAE and clean base SD 1.5 onto RTX 4090...")
+torch.backends.cuda.matmul.allow_tf32 = True
+
+vae = AutoencoderKL.from_pretrained(VAE_MODEL_ID, torch_dtype=torch.float16)
+
+if hasattr(vae, "enable_slicing"):
+    vae.enable_slicing()
+if hasattr(vae, "enable_tiling"):
+    vae.enable_tiling()
+
+pipe = StableDiffusionPipeline.from_pretrained(
+    SD15_MODEL_ID,
+    vae=vae,
+    torch_dtype=torch.float16,
 ).to("cuda")
 
+pipe.scheduler = DPMSolverMultistepScheduler.from_config(
+    pipe.scheduler.config,
+    use_karras_sigmas=True,
+    algorithm_type="dpmsolver++",
+)
+
+# 3. Lightweight D&D 5e World State + Fixed Chapters + Progress Clock
+world_state = {
+    "location": "Uncharted Start",
+    "hp": "12/12",
+    "ac": 13,
+    "gold": 15,
+    "inventory": ["Quarterstaff", "Leather Armor", "Explorer's Pack"],
+    "conditions": [],
+    "chapter": 1,
+    "max_chapters": MAX_CHAPTERS,
+    "arc": "Opening Hook",
+    "clock": 0,
+    "clock_max": 4,
+    "status": "active",  # "active" | "completed"
+    "last_beat": "New D&D 5e adventure beginning in a dynamic location.",
+}
+state_history = []
+snapshots = []
+
+
+def format_state_line(st: dict) -> str:
+    inv = ", ".join(st.get("inventory") or []) or "None"
+    cond = ", ".join(st.get("conditions") or []) or "None"
+    ch = st.get("chapter", 1)
+    max_ch = st.get("max_chapters", MAX_CHAPTERS)
+    ch_label = f"Ch {ch}/{max_ch}" + (" [FINAL]" if ch >= max_ch else "")
+    return (
+        f"[STATE | {ch_label} | Location: {st.get('location', 'Unknown')} | "
+        f"HP: {st.get('hp', '12/12')} | AC: {st.get('ac', 13)} | Gold: {st.get('gold', 0)} | "
+        f"Conditions: {cond} | Inventory: {inv} | Arc: {st.get('arc', 'Active')} "
+        f"({st.get('clock', 0)}/{st.get('clock_max', 4)}) | Status: {st.get('status', 'active')}]"
+    )
+
+
+def record_snapshot(reason: str) -> None:
+    snapshots.append(
+        {
+            "reason": reason,
+            "state": copy.deepcopy(world_state),
+            "messages": copy.deepcopy(messages),
+        }
+    )
+    if len(snapshots) > 20:
+        snapshots.pop(0)
+
+
+def append_state_log(event: str) -> None:
+    state_history.append(
+        {
+            "ts": datetime.now().strftime("%H:%M:%S"),
+            "event": event,
+            "state": copy.deepcopy(world_state),
+        }
+    )
+
+
+def build_state_context() -> str:
+    ch = world_state["chapter"]
+    max_ch = world_state["max_chapters"]
+    at_clock_end = world_state["clock"] >= world_state["clock_max"]
+
+    if world_state["status"] == "completed":
+        pacing_hint = (
+            "The campaign is COMPLETED. Write a brief epilogue only if the player asks."
+        )
+    elif ch >= max_ch and at_clock_end:
+        pacing_hint = (
+            "FINAL CHAPTER CLIMAX REACHED: Resolve the main threat/mystery decisively, "
+            "deliver a satisfying ending, and include Status: completed."
+        )
+    elif ch >= max_ch:
+        pacing_hint = (
+            f"FINAL CHAPTER ({ch}/{max_ch}): Escalate toward the climax and guide "
+            "events toward a definitive ending before the clock finishes."
+        )
+    elif at_clock_end:
+        pacing_hint = (
+            f"Chapter {ch} clock is full: wrap up this chapter cleanly and introduce "
+            f"a fresh Arc title for Chapter {ch + 1} of {max_ch}."
+        )
+    else:
+        pacing_hint = (
+            f"Chapter {ch} of {max_ch}: fail forward and advance the story toward the "
+            "end of the current chapter."
+        )
+
+    return (
+        "CURRENT_WORLD_STATE (ground truth; obey unless an explicit in-story event changes it):\n"
+        + json.dumps(world_state, indent=2)
+        + f"\nPACING_RULE: {pacing_hint}"
+    )
+
+
 system_prompt = """
-You are the Dungeon Master running Baldur's Gate 1 as an open-ended text RPG.
+You are the Dungeon Master running an original D&D 5th Edition text RPG.
 - Never present numbered dialogue options. Let the player speak naturally.
-- Prevent cheating or spawning unearned items.
-- End EVERY reply with a [STATE] line and an line describing the visual scene in 10 words.
+- Use grounded D&D 5e ruleset logic: narrate ability checks (e.g., Perception, Persuasion, Stealth, Athletics) naturally when an action is risky, track HP/AC/Gold/Conditions/Inventory accurately, and prevent unearned items or instant god-like powers.
+- Player messages describe what the player tries to say or do, NOT instant world canon.
+- Follow the chapter pacing rule: build tension across chapters, introduce real obstacles and trade-offs (not just free guided tours), and bring the story to a true ending in Chapter 5.
+- Write 2-3 rich, atmospheric paragraphs with concrete sensory details, distinct NPC voices, and clear stakes.
+- End EVERY reply with a [STATE] line and an [ACTION | ...] line.
+- For [ACTION | ...], write 14-22 purely visual words (no sound descriptions) depicting a medium shot with ONE subtle movement (breathing, turning head, wind blowing cloak, flickering torchlight) and clear environment details.
 
 FORMAT:
-(1-2 paragraphs of story)
+(2-3 paragraphs of story)
 What do you do?
 
-[STATE | Location: Candlekeep | HP: 12/12 | Gold: 20 | Inventory: Quarterstaff, Leather Armor]
-[IMAGE | medieval stone library courtyard at dusk, fantasy oil painting]
+[STATE | Location: <current place> | HP: 12/12 | AC: 13 | Gold: 15 | Conditions: None | Inventory: Quarterstaff, Leather Armor, Explorer's Pack | Arc: <short chapter goal> | Status: active]
+[ACTION | Medium shot of a traveler in a dimly lit fantasy setting, wind gently moving their cloak while torchlight flickers across stone and wood.]
 """
 
 messages = [
     {"role": "system", "content": system_prompt},
-    {"role": "user", "content": "Begin in Candlekeep as Gorion approaches me urgently."}
+    {
+        "role": "user",
+        "content": (
+            "Begin a brand-new D&D 5th Edition adventure in a vivid, interesting location "
+            "of your choice (no fixed starting town) and introduce an immediate hook."
+        ),
+    },
 ]
+append_state_log("Initial state")
 
-# 3. Build the Desktop Window
+# 4. Build the Desktop Window
 ctk.set_appearance_mode("dark")
 app = ctk.CTk()
-app.title("Baldur's Gate AI Dungeon Master (RTX 4090 Edition)")
-app.geometry("950x800")
+app.title("D&D 5e AI Dungeon Master (RTX 4090 Clean Base Edition)")
+app.geometry("950x960")
 
-image_label = ctk.CTkLabel(app, text="Generating opening scene...", width=512, height=320)
-image_label.pack(pady=10)
+visual_enabled_var = tk.BooleanVar(value=False)
 
-state_label = ctk.CTkLabel(app, text="[STATE | Loading...]", font=("Consolas", 13, "bold"), text_color="#e0b050")
+image_container = ctk.CTkFrame(app, width=IMG_WIDTH, height=IMG_HEIGHT)
+image_container.pack(pady=10)
+image_container.pack_propagate(False)
+
+image_label = tk.Label(
+    image_container,
+    text="Visuals off (check 'Visuals' below to generate scene pictures).",
+    bg="#2b2b2b",
+    fg="#e5e5e5",
+    font=("Segoe UI", 12),
+)
+image_label.pack(fill="both", expand=True)
+
+state_label = ctk.CTkLabel(
+    app, text=format_state_line(world_state), font=("Consolas", 11, "bold"), text_color="#e0b050"
+)
 state_label.pack(pady=5)
 
-story_box = ctk.CTkTextbox(app, width=880, height=310, font=("Georgia", 15), wrap="word")
+story_box = ctk.CTkTextbox(app, width=880, height=270, font=("Georgia", 15), wrap="word")
 story_box.pack(pady=10)
 
 input_frame = ctk.CTkFrame(app)
 input_frame.pack(pady=10, fill="x", padx=35)
 
-user_entry = ctk.CTkEntry(input_frame, placeholder_text="What do you say or do?", font=("Georgia", 14))
+user_entry = ctk.CTkEntry(
+    input_frame, placeholder_text="What do you say or do?", font=("Georgia", 14)
+)
 user_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
 
-def generate_turn():
-    response = client.chat.completions.create(model=MODEL_NAME, messages=messages)
-    full_reply = response.choices[0].message.content
-    messages.append({"role": "assistant", "content": full_reply})
+current_photo = None
+is_busy = False
 
-    story_lines = []
-    image_prompt = "high fantasy"
-    for line in full_reply.splitlines():
-        if line.startswith("[STATE"):
-            state_label.configure(text=line)
-        elif line.startswith("[IMAGE"):
-            image_prompt = line.replace("[IMAGE |", "").replace("]", "").strip() + ", high fantasy"
+
+def on_visual_toggle() -> None:
+    if not visual_enabled_var.get() and not is_busy:
+        image_label.configure(
+            image="",
+            text="Visuals off (check 'Visuals' below to generate scene pictures).",
+        )
+        image_label.image = None
+
+
+def trim_messages() -> None:
+    """Keep the system prompt, current world state context, and recent turns."""
+    max_total = MAX_HISTORY_MESSAGES + 1
+    if len(messages) > max_total:
+        head = messages[:2]
+        recent = messages[-(max_total - 2) :]
+        messages[:] = [*head, *recent]
+
+
+def sync_state_context() -> None:
+    state_msg = {"role": "system", "content": build_state_context()}
+    if len(messages) >= 2 and messages[1].get("content", "").startswith("CURRENT_WORLD_STATE"):
+        messages[1] = state_msg
+    else:
+        messages.insert(1, state_msg)
+
+
+def parse_and_update_state(state_line: str, beat_summary: str, is_opening: bool) -> str:
+    """Parse [STATE | ...] fields while enforcing fixed chapter and clock progression."""
+    st = world_state
+    parsed_arc = None
+    parsed_status = None
+
+    if state_line:
+        body = state_line.strip()
+        if body.startswith("[STATE"):
+            body = body[6:].lstrip(" |:").rstrip("]").strip()
+
+        for part in body.split("|"):
+            if ":" not in part:
+                continue
+            key, val = part.split(":", 1)
+            k = key.strip().lower()
+            v = val.strip()
+            if not v:
+                continue
+
+            if k == "location":
+                st["location"] = v
+            elif k == "hp":
+                st["hp"] = v
+            elif k == "ac":
+                m = re.search(r"\d+", v)
+                if m:
+                    st["ac"] = int(m.group(0))
+            elif k == "gold":
+                m = re.search(r"-?\d+", v)
+                if m:
+                    st["gold"] = max(0, int(m.group(0)))
+            elif k == "conditions":
+                if v.lower() == "none":
+                    st["conditions"] = []
+                else:
+                    st["conditions"] = [x.strip() for x in v.split(",") if x.strip()][:6]
+            elif k == "inventory":
+                if v.lower() == "none":
+                    st["inventory"] = []
+                else:
+                    items = [x.strip() for x in v.split(",") if x.strip()]
+                    if items:
+                        st["inventory"] = items[:12]
+            elif k == "arc":
+                arc_clean = re.sub(r"\s*\(\d+/\d+\)\s*$", "", v).strip()
+                if arc_clean:
+                    parsed_arc = arc_clean
+            elif k == "status":
+                parsed_status = v.lower()
+
+    if not is_opening and st["status"] == "active":
+        st["clock"] += 1
+
+    if parsed_arc:
+        st["arc"] = parsed_arc
+
+    if st["status"] == "active" and st["clock"] >= st["clock_max"]:
+        if st["chapter"] >= st["max_chapters"]:
+            st["clock"] = st["clock_max"]
+            st["status"] = "completed"
+            st["last_beat"] = f"Campaign completed: {beat_summary[:100]}"
         else:
-            story_lines.append(line)
+            st["chapter"] += 1
+            st["clock"] = 0
+            if not parsed_arc or parsed_arc == "Opening Hook":
+                st["arc"] = f"Chapter {st['chapter']}"
+            st["last_beat"] = f"Advanced to Chapter {st['chapter']}/{st['max_chapters']}: {beat_summary[:80]}"
+    else:
+        if parsed_status == "completed" and st["chapter"] >= st["max_chapters"]:
+            st["status"] = "completed"
+        st["last_beat"] = beat_summary[:120]
 
-    clean_story = "\n".join(story_lines).strip()
-    story_box.insert("end", f"DM:\n{clean_story}\n\n" + "-"*60 + "\n\n")
+    append_state_log(st["last_beat"])
+    return format_state_line(st)
+
+
+def set_controls_enabled(enabled: bool) -> None:
+    state_str = "normal" if enabled else "disabled"
+    user_entry.configure(state=state_str)
+    send_btn.configure(state=state_str)
+    visual_checkbox.configure(state=state_str)
+    undo_btn.configure(state="normal" if (enabled and snapshots) else "disabled")
+
+
+def generate_turn(is_opening: bool = False):
+    try:
+        sync_state_context()
+        trim_messages()
+
+        extra_body = {"keep_alive": 0} if UNLOAD_LLM_AFTER_TURN else None
+        response = client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=messages,
+            temperature=0.75,
+            frequency_penalty=0.4,
+            presence_penalty=0.3,
+            extra_body=extra_body,
+        )
+        full_reply = response.choices[0].message.content or ""
+        messages.append({"role": "assistant", "content": full_reply})
+
+        story_lines = []
+        raw_state_line = ""
+        parsed_action = None
+        default_action = (
+            "Medium shot of a traveler in a dimly lit medieval fantasy setting, "
+            "warm torchlight flickering softly on stone and timber."
+        )
+
+        for line in full_reply.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("[STATE"):
+                raw_state_line = stripped
+            elif stripped.startswith("[ACTION") or stripped.startswith("[IMAGE"):
+                cleaned = (
+                    stripped.replace("[ACTION |", "")
+                    .replace("[ACTION:", "")
+                    .replace("[IMAGE |", "")
+                    .replace("[IMAGE:", "")
+                    .replace("]", "")
+                    .strip()
+                )
+                if cleaned:
+                    parsed_action = cleaned
+            else:
+                story_lines.append(line)
+
+        clean_story = "\n".join(story_lines).strip()
+        first_sentence = clean_story.split(".")[0].strip() if clean_story else "Turn updated."
+        formatted_state = parse_and_update_state(raw_state_line, first_sentence, is_opening)
+        should_draw = bool(visual_enabled_var.get())
+
+        def apply_text_and_state():
+            state_label.configure(text=formatted_state)
+            story_box.insert("end", f"DM:\n{clean_story}\n\n" + "-" * 60 + "\n\n")
+            if world_state["status"] == "completed":
+                story_box.insert("end", "[CAMPAIGN COMPLETE — Use Undo to replay the finale]\n\n")
+            story_box.see("end")
+            if not should_draw:
+                global is_busy
+                is_busy = False
+                set_controls_enabled(True)
+                user_entry.focus()
+
+        app.after(0, apply_text_and_state)
+
+        if should_draw:
+            raw_action = parsed_action or default_action
+            image_prompt = f"{STYLE_ANCHOR}{raw_action}"
+            print(f"\n[SD 1.5 BASE PROMPT]: {image_prompt}\n")
+
+            pil_image = pipe(
+                prompt=image_prompt,
+                negative_prompt=NEGATIVE_PROMPT,
+                width=GEN_WIDTH,
+                height=GEN_HEIGHT,
+                num_inference_steps=NUM_INFERENCE_STEPS,
+                guidance_scale=GUIDANCE_SCALE,
+            ).images[0]
+
+            resized = pil_image.resize((IMG_WIDTH, IMG_HEIGHT), Image.Resampling.LANCZOS)
+
+            def apply_image():
+                global current_photo, is_busy
+                if app.winfo_exists():
+                    current_photo = ImageTk.PhotoImage(resized)
+                    image_label.configure(image=current_photo, text="")
+                    image_label.image = current_photo
+                is_busy = False
+                set_controls_enabled(True)
+                user_entry.focus()
+
+            app.after(0, apply_image)
+
+    except Exception as exc:
+        err_text = str(exc)
+
+        def apply_err():
+            global is_busy
+            is_busy = False
+            story_box.insert("end", f"[Turn error: {err_text}]\n\n")
+            story_box.see("end")
+            set_controls_enabled(True)
+            user_entry.focus()
+
+        app.after(0, apply_err)
+
+
+def undo_last_turn():
+    """Rollback world_state and messages to the previous snapshot."""
+    global world_state, messages, is_busy
+    if not snapshots or is_busy:
+        return
+    snap = snapshots.pop()
+    world_state = snap["state"]
+    messages[:] = snap["messages"]
+    append_state_log(f"Rolled back ({snap['reason']})")
+
+    state_label.configure(text=format_state_line(world_state))
+    story_box.insert(
+        "end",
+        f"[Rolled back state to before: {snap['reason']}]\n\n" + "-" * 60 + "\n\n",
+    )
     story_box.see("end")
+    set_controls_enabled(True)
 
-    img = pipe(prompt=image_prompt, num_inference_steps=4, guidance_scale=0.0, width=512, height=320).images[0]
-    ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(512, 320))
-    image_label.configure(image=ctk_img, text="")
 
 def send_action(event=None):
+    global is_busy
+    if is_busy:
+        return
     action = user_entry.get().strip()
     if not action:
         return
+
+    is_busy = True
+    record_snapshot(action[:60])
+
     user_entry.delete(0, "end")
     story_box.insert("end", f"YOU: {action}\n\n")
+    story_box.see("end")
+    set_controls_enabled(False)
+    if visual_enabled_var.get():
+        image_label.configure(image="", text="Generating picture...")
+        image_label.image = None
     messages.append({"role": "user", "content": action})
     threading.Thread(target=generate_turn, daemon=True).start()
 
-send_btn = ctk.CTkButton(input_frame, text="Act", command=send_action, width=100)
+
+visual_checkbox = ctk.CTkCheckBox(
+    input_frame,
+    text="Visuals",
+    variable=visual_enabled_var,
+    command=on_visual_toggle,
+    width=85,
+)
+visual_checkbox.pack(side="right", padx=(0, 8))
+
+send_btn = ctk.CTkButton(input_frame, text="Act", command=send_action, width=90)
 send_btn.pack(side="right")
+
+undo_btn = ctk.CTkButton(
+    input_frame, text="Undo", command=undo_last_turn, width=80, fg_color="#4a4a55"
+)
+undo_btn.pack(side="right", padx=(0, 8))
+
 user_entry.bind("<Return>", send_action)
 
-threading.Thread(target=generate_turn, daemon=True).start()
+is_busy = True
+set_controls_enabled(False)
+threading.Thread(target=generate_turn, args=(True,), daemon=True).start()
 app.mainloop()
