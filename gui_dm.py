@@ -38,8 +38,9 @@ SD15_MODEL_ID = "SG161222/Realistic_Vision_V5.1_noVAE"
 VAE_MODEL_ID = "stabilityai/sd-vae-ft-mse"
 
 STYLE_ANCHOR = (
-    "Classic fantasy RPG oil painting, practical adventurer gear, "
-    "muted earth tones, warm torchlight, textured canvas: "
+    "Classic fantasy RPG sourcebook illustration, traditional oil painting, "
+    "rich brushwork, textured canvas, muted earth tones, warm torchlight, "
+    "dramatic lighting: "
 )
 
 NEGATIVE_PROMPT = (
@@ -81,6 +82,31 @@ def should_unload_llm_now(visuals_enabled: bool) -> bool:
         return False
     # I auto-läge frigörs VRAM för bildsteget endast på låg-VRAM-GPU:er
     return bool(visuals_enabled and LOW_VRAM_MODE)
+
+
+def frame_player_action_for_dm(raw_action: str) -> str:
+    """Frame any player input as an attempted D&D action without inventing extra intent."""
+    cleaned = re.sub(r"\s+", " ", (raw_action or "")).strip()
+    if not cleaned:
+        return cleaned
+    return (
+        f"[Player attempted action]: {cleaned}\n"
+        f"Resolve this naturally within the D&D 5e scene, including any appropriate "
+        f"ability check, NPC reaction, or consequence."
+    )
+
+
+def extract_visual_subject_from_dm(story_text: str, max_words: int = 12) -> str:
+    """Derive a concise visual focus from the latest DM reply without altering story text."""
+    text = re.sub(r"\s+", " ", (story_text or "")).strip()
+    if not text:
+        return "fantasy scene, torchlit stone and wood"
+
+    first_part = re.split(r"(?<=[.!?])\s+", text)[0]
+    words = re.findall(r"[A-Za-z0-9'-]+", first_part)
+    if not words:
+        words = re.findall(r"[A-Za-z0-9'-]+", text)
+    return " ".join(words[:max_words])
 
 
 def get_sd_pipeline(status_callback=None) -> StableDiffusionPipeline:
@@ -248,14 +274,14 @@ You are the Dungeon Master running an original D&D 5th Edition text RPG.
 - Follow the chapter pacing rule: build tension across chapters, introduce real obstacles and trade-offs (not just free guided tours), and bring the story to a true ending in Chapter 5.
 - Write 2-3 rich, atmospheric paragraphs with concrete sensory details, distinct NPC voices, and clear stakes.
 - End EVERY reply with a [STATE] line and an [ACTION | ...] line.
-- For [ACTION | ...], write 10-16 concise purely visual words (no sound descriptions) depicting a medium shot with ONE subtle movement and clear setting details.
+- For [ACTION | ...], write 14-22 purely visual words (no sound descriptions) depicting a medium shot with ONE subtle movement (breathing, turning head, wind blowing cloak, flickering torchlight) and clear environment details.
 
 FORMAT:
 (2-3 paragraphs of story)
 What do you do?
 
 [STATE | Location: <current place> | HP: 12/12 | AC: 13 | Gold: 15 | Conditions: None | Inventory: Quarterstaff, Leather Armor, Explorer's Pack | Arc: <short chapter goal> | Status: active]
-[ACTION | Medium shot of a traveler in a dimly lit stone tavern, cloak shifting as torchlight flickers.]
+[ACTION | Medium shot of a traveler in a dimly lit fantasy setting, wind gently moving their cloak while torchlight flickers across stone and wood.]
 """
 
 # Initial meddelandelista; CURRENT_WORLD_STATE injiceras på index 1 via sync_state_context()
@@ -511,22 +537,14 @@ def generate_turn(is_opening: bool = False):
         # Separera berättelsetext från kontrollraderna [STATE ...] och [ACTION ...]
         story_lines = []
         raw_state_line = ""
-        parsed_action = None
-        default_action = (
-            "Medium shot of a traveler in a dimly lit stone tavern, "
-            "cloak shifting as torchlight flickers."
-        )
 
         for line in full_reply.splitlines():
             stripped = line.strip()
             if stripped.startswith("[STATE"):
                 raw_state_line = stripped
             elif stripped.startswith("[ACTION") or stripped.startswith("[IMAGE"):
-                cleaned = re.sub(r"^\[(ACTION|IMAGE)\s*[:|]\s*", "", stripped)
-                if cleaned.endswith("]"):
-                    cleaned = cleaned[:-1].strip()
-                if cleaned:
-                    parsed_action = cleaned
+                # Ignored for visual generation; derived directly from latest clean_story below
+                continue
             else:
                 story_lines.append(line)
 
@@ -559,7 +577,7 @@ def generate_turn(is_opening: bool = False):
             sd_pipe = get_sd_pipeline(status_callback=update_img_status)
             update_img_status("Generating picture...")
 
-            raw_action = parsed_action or default_action
+            raw_action = extract_visual_subject_from_dm(clean_story, max_words=12)
             image_prompt = f"{STYLE_ANCHOR}{raw_action}"
             print(f"\n[SD 1.5 PROMPT ({DEVICE})]: {image_prompt}\n")
 
@@ -647,8 +665,9 @@ def send_action(event=None):
     if visual_enabled_var.get():
         image_label.configure(image="", text="Generating picture...")
         image_label.image = None
+    framed_action = frame_player_action_for_dm(action)
     with state_lock:
-        messages.append({"role": "user", "content": action})
+        messages.append({"role": "user", "content": framed_action})
     threading.Thread(target=generate_turn, daemon=True).start()
 
 
