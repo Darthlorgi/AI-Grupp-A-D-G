@@ -137,6 +137,7 @@ while True:
         print("Adventure ended!")
         break
 
+    # Save your move to memory
     messages.append({"role": "user", "content": player_action})
     round_num += 1
     
