@@ -15,7 +15,7 @@ from diffusers import (
 )
 from openai import OpenAI
 
-# 1. Connect to local Ollama (configurable via environment variables)
+# 1. Anslutning till lokal Ollama (OpenAI-kompatibelt API) och konfiguration
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
 MODEL_NAME = os.getenv("OLLAMA_MODEL", "llama3.2")
 UNLOAD_LLM_AFTER_TURN = os.getenv("UNLOAD_LLM_AFTER_TURN", "auto").lower()
@@ -24,17 +24,16 @@ client = OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama")
 MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "12"))
 MAX_CHAPTERS = 5
 
-# Display size inside the window
+# Visningsstorlek i GUI:t vs. intern genereringsupplösning (lägre för snabbare körning/VRAM)
 IMG_WIDTH = 560
 IMG_HEIGHT = 360
 
-# Faster / lower-VRAM SD 1.5 defaults (override via env vars if desired)
 GEN_WIDTH = int(os.getenv("GEN_WIDTH", "320"))
 GEN_HEIGHT = int(os.getenv("GEN_HEIGHT", "256"))
 GUIDANCE_SCALE = float(os.getenv("GUIDANCE_SCALE", "6.5"))
 NUM_INFERENCE_STEPS = int(os.getenv("NUM_INFERENCE_STEPS", "10"))
 
-# SD 1.5 Clean Base Model & VAE Settings
+# SD 1.5-modell, separat VAE och prompt-ankare för konsekvent bildstil
 SD15_MODEL_ID = "SG161222/Realistic_Vision_V5.1_noVAE"
 VAE_MODEL_ID = "stabilityai/sd-vae-ft-mse"
 
@@ -52,11 +51,11 @@ NEGATIVE_PROMPT = (
 
 
 def detect_compute_config() -> tuple[str, torch.dtype, float | None, bool]:
-    """Select device, dtype, VRAM (GB), and whether low-VRAM mode should be active."""
+    """Välj hårdvara (CUDA/MPS/CPU), dtype, VRAM och låg-VRAM-läge."""
     if torch.cuda.is_available():
         props = torch.cuda.get_device_properties(0)
         vram_gb = props.total_memory / (1024**3)
-        # TF32 is only supported on Ampere (SM 8.0) and newer GPUs, not GTX 1060 (SM 6.1)
+        # TF32 kräver Ampere (SM 8.0) eller nyare; undviks t.ex. på äldre kort som GTX 1060
         if props.major >= 8:
             torch.backends.cuda.matmul.allow_tf32 = True
         low_vram = vram_gb <= 6.5
@@ -70,22 +69,22 @@ def detect_compute_config() -> tuple[str, torch.dtype, float | None, bool]:
 
 DEVICE, TORCH_DTYPE, CUDA_VRAM_GB, LOW_VRAM_MODE = detect_compute_config()
 pipe = None
-pipe_lock = threading.Lock()
-state_lock = threading.Lock()
+pipe_lock = threading.Lock()   # Skyddar lazy-initiering av Stable Diffusion
+state_lock = threading.Lock()  # Skyddar world_state, messages, snapshots och state_history
 
 
 def should_unload_llm_now(visuals_enabled: bool) -> bool:
-    """Decide whether Ollama should release the LLM from VRAM after a turn."""
+    """Avgör om Ollama ska beordras att släppa LLM-vikter (keep_alive: 0) efter rundan."""
     if UNLOAD_LLM_AFTER_TURN in ("1", "true", "yes"):
         return True
     if UNLOAD_LLM_AFTER_TURN in ("0", "false", "no"):
         return False
-    # In "auto" mode: free LLM VRAM when generating images on low-VRAM GPUs
+    # I auto-läge frigörs VRAM för bildsteget endast på låg-VRAM-GPU:er
     return bool(visuals_enabled and LOW_VRAM_MODE)
 
 
 def get_sd_pipeline(status_callback=None) -> StableDiffusionPipeline:
-    """Lazily load and cache the SD 1.5 + VAE pipeline with memory optimizations."""
+    """Ladda och cacha SD 1.5 + VAE först när bildgenerering faktiskt behövs."""
     global pipe
     with pipe_lock:
         if pipe is not None:
@@ -99,6 +98,7 @@ def get_sd_pipeline(status_callback=None) -> StableDiffusionPipeline:
             )
             status_callback(msg)
 
+        # VAE-slicing och tiling minskar minnestoppar vid avkodning av bilder
         vae = AutoencoderKL.from_pretrained(VAE_MODEL_ID, dtype=TORCH_DTYPE)
         if hasattr(vae, "enable_slicing"):
             vae.enable_slicing()
@@ -121,6 +121,7 @@ def get_sd_pipeline(status_callback=None) -> StableDiffusionPipeline:
         if hasattr(loaded_pipe, "enable_attention_slicing"):
             loaded_pipe.enable_attention_slicing()
 
+        # Placera pipen efter hårdvara; sekventiell CPU-offload sparar VRAM på små CUDA-kort
         if DEVICE == "cuda":
             if LOW_VRAM_MODE and hasattr(loaded_pipe, "enable_sequential_cpu_offload"):
                 loaded_pipe.enable_sequential_cpu_offload()
@@ -135,7 +136,7 @@ def get_sd_pipeline(status_callback=None) -> StableDiffusionPipeline:
         return pipe
 
 
-# 2. Lightweight D&D 5e World State + Fixed Chapters + Progress Clock
+# 2. Världstillstånd (D&D 5e), kapitelklocka, historiklogg och Undo-snapshots
 world_state = {
     "location": "Uncharted Start",
     "hp": "12/12",
@@ -151,11 +152,12 @@ world_state = {
     "status": "active",  # "active" | "completed"
     "last_beat": "New D&D 5e adventure beginning in a dynamic location.",
 }
-state_history = []
-snapshots = []
+state_history = []  # Ringbuffert (max 100 poster) för felsökning/spårning
+snapshots = []      # Ringbuffert (max 12 poster) för Undo-återställning
 
 
 def format_state_line(st: dict) -> str:
+    """Formatera world_state till en kompakt statusrad för GUI:t."""
     inv = ", ".join(st.get("inventory") or []) or "None"
     cond = ", ".join(st.get("conditions") or []) or "None"
     ch = st.get("chapter", 1)
@@ -170,6 +172,7 @@ def format_state_line(st: dict) -> str:
 
 
 def record_snapshot(reason: str) -> None:
+    """Spara djupa kopior av tillstånd och chatthistorik före en spelarhandling."""
     with state_lock:
         snapshots.append(
             {
@@ -183,6 +186,7 @@ def record_snapshot(reason: str) -> None:
 
 
 def append_state_log(event: str) -> None:
+    """Lägg till en tidsstämplad händelse i state_history."""
     with state_lock:
         state_history.append(
             {
@@ -196,6 +200,7 @@ def append_state_log(event: str) -> None:
 
 
 def build_state_context() -> str:
+    """Bygg systemkontext med ground-truth state och kapitelberoende PACING_RULE."""
     with state_lock:
         ch = world_state["chapter"]
         max_ch = world_state["max_chapters"]
@@ -253,6 +258,7 @@ What do you do?
 [ACTION | Medium shot of a traveler in a dimly lit stone tavern, cloak shifting as torchlight flickers.]
 """
 
+# Initial meddelandelista; CURRENT_WORLD_STATE injiceras på index 1 via sync_state_context()
 messages = [
     {"role": "system", "content": system_prompt},
     {
@@ -265,7 +271,7 @@ messages = [
 ]
 append_state_log("Initial state")
 
-# 3. Build the Desktop Window
+# 3. CustomTkinter-GUI och widget-hierarki
 ctk.set_appearance_mode("dark")
 app = ctk.CTk()
 vram_label = f"{CUDA_VRAM_GB:.1f}GB" if CUDA_VRAM_GB is not None else DEVICE.upper()
@@ -275,6 +281,7 @@ app.minsize(700, 560)
 
 visual_enabled_var = tk.BooleanVar(value=False)
 
+# Fast bildbehållare så att textstatus och bilder inte ändrar fönsterlayouten
 image_container = ctk.CTkFrame(app, width=IMG_WIDTH, height=IMG_HEIGHT)
 image_container.pack(pady=(8, 4))
 image_container.pack_propagate(False)
@@ -297,7 +304,7 @@ state_label = ctk.CTkLabel(
 )
 state_label.pack(pady=(2, 4))
 
-# Pack input_frame first at the bottom so controls stay visible even on smaller screens
+# Packa inmatningsraden nederst först så att knappar alltid syns vid små fönster
 input_frame = ctk.CTkFrame(app)
 input_frame.pack(side="bottom", pady=10, fill="x", padx=25)
 
@@ -309,12 +316,12 @@ user_entry = ctk.CTkEntry(
 )
 user_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
 
-current_photo = None
-is_busy = False
+current_photo = None  # Håller referens till PhotoImage så GC inte rensar bilden
+is_busy = False       # Enkel upptagen-flagga för att blockera parallella rundor
 
 
 def preload_sd_in_background() -> None:
-    """Load the image pipeline when toggled on so it is ready before or during a turn."""
+    """Förladda bildpipen i en bakgrundstråd och uppdatera GUI-status säkert."""
     try:
         def update_status(msg: str) -> None:
             if not is_busy and visual_enabled_var.get() and app.winfo_exists():
@@ -341,6 +348,7 @@ def preload_sd_in_background() -> None:
 
 
 def on_visual_toggle() -> None:
+    """Hantera av/på-växling för bildgenerering."""
     if is_busy:
         return
     if visual_enabled_var.get():
@@ -361,7 +369,7 @@ def on_visual_toggle() -> None:
 
 
 def trim_messages() -> None:
-    """Keep the system prompt, current world state context, and recent turns."""
+    """Korta historiken men behåll systemprompt, state-kontext och senaste rundor."""
     max_total = MAX_HISTORY_MESSAGES + 1
     if len(messages) > max_total:
         head = messages[:2]
@@ -370,6 +378,7 @@ def trim_messages() -> None:
 
 
 def sync_state_context() -> None:
+    """Synka CURRENT_WORLD_STATE på index 1 i messages innan LLM-anrop."""
     state_msg = {"role": "system", "content": build_state_context()}
     with state_lock:
         if len(messages) >= 2 and messages[1].get("content", "").startswith(
@@ -381,7 +390,7 @@ def sync_state_context() -> None:
 
 
 def parse_and_update_state(state_line: str, beat_summary: str, is_opening: bool) -> str:
-    """Parse [STATE | ...] fields while enforcing fixed chapter and clock progression."""
+    """Tolka [STATE | ...] från LLM och uppdatera kapitel/klocka deterministiskt."""
     with state_lock:
         st = world_state
         parsed_arc = None
@@ -432,12 +441,14 @@ def parse_and_update_state(state_line: str, beat_summary: str, is_opening: bool)
                 elif k == "status":
                     parsed_status = v.lower()
 
+        # Öka klockan efter varje spelarrunda (inte vid själva öppningsscenen)
         if not is_opening and st["status"] == "active":
             st["clock"] += 1
 
         if parsed_arc:
             st["arc"] = parsed_arc
 
+        # Kapitelväxling eller kampanjavslut när klockan fyllts
         if st["status"] == "active" and st["clock"] >= st["clock_max"]:
             if st["chapter"] >= st["max_chapters"]:
                 st["clock"] = st["clock_max"]
@@ -464,6 +475,7 @@ def parse_and_update_state(state_line: str, beat_summary: str, is_opening: bool)
 
 
 def set_controls_enabled(enabled: bool) -> None:
+    """Aktivera eller lås inmatning och knappar; Undo kräver sparad snapshot."""
     state_str = "normal" if enabled else "disabled"
     user_entry.configure(state=state_str)
     send_btn.configure(state=state_str)
@@ -474,6 +486,7 @@ def set_controls_enabled(enabled: bool) -> None:
 
 
 def generate_turn(is_opening: bool = False):
+    """Kör en full runda: LLM-svar, state-parsing och (valfritt) bildgenerering."""
     try:
         sync_state_context()
         with state_lock:
@@ -495,6 +508,7 @@ def generate_turn(is_opening: bool = False):
         with state_lock:
             messages.append({"role": "assistant", "content": full_reply})
 
+        # Separera berättelsetext från kontrollraderna [STATE ...] och [ACTION ...]
         story_lines = []
         raw_state_line = ""
         parsed_action = None
@@ -529,6 +543,7 @@ def generate_turn(is_opening: bool = False):
             if is_completed:
                 story_box.insert("end", "[CAMPAIGN COMPLETE — Use Undo to replay the finale]\n\n")
             story_box.see("end")
+            # Om inga bilder ska ritas är rundan klar här
             if not should_draw:
                 global is_busy
                 is_busy = False
@@ -590,7 +605,7 @@ def generate_turn(is_opening: bool = False):
 
 
 def undo_last_turn():
-    """Rollback world_state and messages to the previous snapshot."""
+    """Återställ world_state och messages till senaste sparade snapshot."""
     global world_state, messages, is_busy
     if is_busy:
         return
@@ -614,6 +629,7 @@ def undo_last_turn():
 
 
 def send_action(event=None):
+    """Skicka spelarens handling, ta snapshot och starta bakgrundsrunda."""
     global is_busy
     if is_busy:
         return
@@ -636,6 +652,7 @@ def send_action(event=None):
     threading.Thread(target=generate_turn, daemon=True).start()
 
 
+# Kontrollknappar i bottenraden
 visual_checkbox = ctk.CTkCheckBox(
     input_frame,
     text="Visuals",
@@ -655,6 +672,7 @@ undo_btn.pack(side="right", padx=(0, 8))
 
 user_entry.bind("<Return>", send_action)
 
+# Starta öppningsrundan i bakgrunden och kör Tkinter-loopen
 is_busy = True
 set_controls_enabled(False)
 threading.Thread(target=generate_turn, args=(True,), daemon=True).start()
