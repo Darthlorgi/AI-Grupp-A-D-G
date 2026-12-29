@@ -56,3 +56,4 @@ while True:
 
     # Save your move to memory
     messages.append({"role": "user", "content": player_action})
+    
