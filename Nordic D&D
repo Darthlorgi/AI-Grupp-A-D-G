@@ -431,5 +431,3 @@ Relevant saga-lore:
             print("Kampanjen är slutförd (alla 4 kapitel klara)!")
             break
         print(f"\n--- {nxt} ---\n")
-
-        
