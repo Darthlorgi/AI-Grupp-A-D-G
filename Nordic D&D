@@ -1,0 +1,433 @@
+import json
+import random
+import re
+from pathlib import Path
+from urllib.parse import urljoin
+from urllib.request import Request, urlopen
+import numpy as np
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama", timeout=30.0)
+EMBED_MODEL = "nomic-embed-text:latest"
+CHAT_MODEL = "llama3.2"
+
+SAGOR_INDEX_URL = "https://www.ungafakta.se/vikingar/sagor/"
+
+KNOWN_SAGA_SLUGS = [
+    "beowulf",
+    "sigurd-drakdodaren",
+    "sagan-om-darrande-hott",
+    "grette-den-starke-och-glam-den-gruvlige",
+    "varlden-skapas",
+    "vanakriget",
+    "fenrisulven-fjattras",
+    "tors-fiske",
+    "tors-kamp-med-jatten-hrungner",
+    "resan-till-utgardaloke",
+    "mjolner-blir-stulen",
+    "balders-dod",
+    "ragnarok",
+]
+
+FALLBACK_CHUNKS = [
+    {"id": "beowulf_1", "saga": "beowulf", "text": "Beowulf reser till Heorot för att besegra trollet Grendel och senare Grendels mor i kärret."},
+    {"id": "sigurd_1", "saga": "sigurd-drakdodaren", "text": "Sigurd smider sitt svärd och möter draken som vaktar det förbannade guldet."},
+    {"id": "grette_1", "saga": "grette-den-starke-och-glam-den-gruvlige", "text": "Grette brottas med vålnaden Glåm i mörkret och bär en förbannelse efter striden."},
+    {"id": "tor_1", "saga": "tors-kamp-med-jatten-hrungner", "text": "Tor utmanar jätten Hrungner med Mjölner i en duell vid gränsstenen."},
+    {"id": "utgard_1", "saga": "resan-till-utgardaloke", "text": "I Utgårdaloke döljer illusioner och prövningar jättarnas verkliga makt."},
+    {"id": "fenris_1", "saga": "fenrisulven-fjattras", "text": "Gudarna försöker fjättra Fenrisulven med dvärgarnas bojor innan Ragnarök."},
+    {"id": "ragnarok_1", "saga": "ragnarok", "text": "Vid Ragnarök brakar världarna samman i en sista strid före en ny gryning."},
+]
+
+
+def fetch_html(url: str) -> str:
+    req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    return urlopen(req, timeout=15).read().decode("utf-8", errors="ignore")
+
+
+# 1. Hämta & cacha sagor
+def load_all_sagor(
+    index_url: str = SAGOR_INDEX_URL,
+    cache_path: str = "sagor/sagor_chunks.json",
+) -> list[dict]:
+    cache = Path(cache_path)
+    if cache.exists():
+        try:
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            if isinstance(cached, list) and cached:
+                return cached
+        except Exception:
+            pass
+
+    urls: list[str] = []
+    try:
+        index_html = fetch_html(index_url)
+        hrefs = re.findall(r'href=["\']([^"\']*sagor[^"\']*)["\']', index_html, flags=re.I)
+        seen: set[str] = set()
+        for h in hrefs:
+            u = urljoin(index_url, h).split("#")[0].split("?")[0]
+            if u.rstrip("/") != index_url.rstrip("/") and "/vikingar/sagor/" in u and u not in seen:
+                seen.add(u)
+                urls.append(u)
+    except Exception:
+        urls = []
+
+    if not urls:
+        urls = [urljoin(index_url, f"{s}/") for s in KNOWN_SAGA_SLUGS]
+
+    chunks: list[dict] = []
+    for u in urls:
+        slug = u.rstrip("/").split("/")[-1]
+        try:
+            html = fetch_html(u)
+        except Exception:
+            continue
+
+        paras = [
+            re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", p)).strip()
+            for p in re.findall(r"<p[^>]*>(.*?)</p>", html, flags=re.S)
+        ]
+        idx, buf = 1, ""
+        for p in paras:
+            if len(p) < 40:
+                continue
+            if len(buf) + len(p) > 650 and buf:
+                chunks.append({"id": f"{slug}_{idx}", "saga": slug, "text": buf.strip()})
+                idx += 1
+                buf = p
+            else:
+                buf = f"{buf} {p}".strip()
+        if buf:
+            chunks.append({"id": f"{slug}_{idx}", "saga": slug, "text": buf.strip()})
+
+    if not chunks:
+        chunks = FALLBACK_CHUNKS
+
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps(chunks, ensure_ascii=False, indent=2), encoding="utf-8")
+    return chunks
+
+
+sagor = load_all_sagor()
+print(f"Loaded {len(sagor)} saga chunks")
+
+# 2. Embeddings-index
+saga_embeddings: list[np.ndarray] = []
+for doc in sagor:
+    try:
+        emb = client.embeddings.create(model=EMBED_MODEL, input=[doc["text"]]).data[0].embedding
+        saga_embeddings.append(np.array(emb, dtype=np.float32))
+    except Exception:
+        saga_embeddings.append(np.zeros(1, dtype=np.float32))
+
+
+def retrieve_saga(query: str, top_k: int = 2, preferred_saga: str | None = None) -> list[dict]:
+    if not sagor:
+        return []
+    try:
+        q_emb = np.array(
+            client.embeddings.create(model=EMBED_MODEL, input=[query]).data[0].embedding,
+            dtype=np.float32,
+        )
+        q_norm = np.linalg.norm(q_emb)
+        scored = []
+        for doc, emb in zip(sagor, saga_embeddings):
+            if emb.shape == q_emb.shape and q_norm:
+                denom = q_norm * np.linalg.norm(emb)
+                sim = float(np.dot(q_emb, emb) / denom) if denom else 0.0
+            else:
+                sim = 0.0
+            if preferred_saga and doc["saga"] == preferred_saga:
+                sim += 0.08
+            scored.append({**doc, "sim": sim})
+        scored.sort(key=lambda x: x["sim"], reverse=True)
+        return scored[:top_k]
+    except Exception:
+        return [{**d, "sim": 0.0} for d in sagor[:top_k]]
+
+
+def parse_json_loose(raw: str) -> dict:
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.S)
+    return json.loads(cleaned)
+
+
+# 3. Dynamisk kampanjgenerator (4 kapitel x 4 akter, 2 storylines/kapitel = 8 totalt)
+def build_dynamic_campaign(chunks: list[dict], seed: int | None = None) -> dict[int, dict]:
+    rng = random.Random(seed)
+    by_saga: dict[str, list[dict]] = {}
+    for c in chunks:
+        by_saga.setdefault(c["saga"], []).append(c)
+
+    sagas = list(by_saga.keys()) or list(KNOWN_SAGA_SLUGS)
+    rng.shuffle(sagas)
+    while len(sagas) < 4:
+        sagas.extend(sagas)
+
+    campaign: dict[int, dict] = {}
+    for ch in range(1, 5):
+        saga_a = sagas[(ch - 1) % len(sagas)]
+        saga_b = sagas[ch % len(sagas)] if len(sagas) > 1 else saga_a
+
+        sample_a = " ".join(x["text"][:120] for x in by_saga.get(saga_a, [])[:1])
+        sample_b = " ".join(x["text"][:120] for x in by_saga.get(saga_b, [])[:1])
+
+        prompt = (
+            f"Svara ENDAST med giltig JSON (ingen markdown) för Kapitel {ch} i en D&D-kampanj:\n"
+            f'{{"title":"kort titel","storylines":'
+            f'{{"A":{{"name":"triumf/seger","saga_hint":"{saga_a}","acts":["akt 1","akt 2","akt 3","akt 4"]}},'
+            f'"B":{{"name":"motgång/överlevnad","saga_hint":"{saga_b}","acts":["akt 1","akt 2","akt 3","akt 4"]}}}}}}\n'
+            f"Saga A ({saga_a}): {sample_a}\nSaga B ({saga_b}): {sample_b}"
+        )
+
+        try:
+            resp = client.chat.completions.create(
+                model=CHAT_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                timeout=20.0,
+            )
+            data = parse_json_loose(resp.choices[0].message.content or "{}")
+            acts_a = data["storylines"]["A"]["acts"]
+            acts_b = data["storylines"]["B"]["acts"]
+            if len(acts_a) == 4 and len(acts_b) == 4:
+                data["storylines"]["A"]["saga_hint"] = saga_a
+                data["storylines"]["B"]["saga_hint"] = saga_b
+                campaign[ch] = data
+                continue
+        except Exception:
+            pass
+
+        campaign[ch] = {
+            "title": f"Kapitel {ch}: {saga_a}",
+            "storylines": {
+                "A": {"name": f"Segerns spår ({saga_a})", "saga_hint": saga_a, "acts": [f"Akt {i}" for i in range(1, 5)]},
+                "B": {"name": f"Prövningens spår ({saga_b})", "saga_hint": saga_b, "acts": [f"Akt {i}" for i in range(1, 5)]},
+            },
+        }
+
+    return campaign
+
+
+# 4. Deterministisk regelmotor + utfallsstyrd storyline
+class GameState:
+    def __init__(self, campaign: dict[int, dict]):
+        self.campaign = campaign
+        self.chapter = 1
+        self.act = 1
+        self.storyline = "A"
+        self.turn_in_act = 0
+        self.hp = 30
+        self.ac = 15
+        self.spell_slots = 3
+        self.pos = (0, 0)
+        self.enemy_hp = 18
+        self.enemy_ac = 14
+        self.enemy_pos = (1, 1)
+
+    @property
+    def chapter_data(self) -> dict:
+        return self.campaign[self.chapter]
+
+    @property
+    def storyline_data(self) -> dict:
+        return self.chapter_data["storylines"][self.storyline]
+
+    @property
+    def act_title(self) -> str:
+        return self.storyline_data["acts"][self.act - 1]
+
+    def resolve_storyline_from_outcome(self) -> str:
+        if self.enemy_hp <= 0 and self.hp >= 15:
+            self.storyline = "A"
+        else:
+            self.storyline = "B"
+        return f"Utfalls-storyline: {self.chapter}{self.storyline} ({self.storyline_data['name']})"
+
+    def advance_act(self) -> str | None:
+        outcome_note = ""
+        if self.act == 1:
+            outcome_note = " | " + self.resolve_storyline_from_outcome()
+
+        if self.act < 4:
+            self.act += 1
+            self.enemy_hp = 16 + self.chapter * 4 + self.act * 2
+            self.pos, self.enemy_pos = (0, 0), (1, 1)
+            return f"Akt {self.act}/4: {self.act_title}{outcome_note}"
+        if self.chapter < 4:
+            self.chapter += 1
+            self.act = 1
+            self.storyline = "A"
+            self.hp = min(35, self.hp + 8)
+            self.spell_slots = 3
+            self.enemy_hp = 18 + self.chapter * 4
+            self.pos, self.enemy_pos = (0, 0), (1, 1)
+            return f"KAPITEL {self.chapter}/4: {self.chapter_data['title']}"
+        return None
+
+    def move(self, x: int, y: int) -> dict:
+        if abs(x - self.pos[0]) + abs(y - self.pos[1]) > 2:
+            return {"error": "Max 2 rutor per runda."}
+        self.pos = (x, y)
+        return {"pos": self.pos}
+
+    def attack(self, target: str) -> dict:
+        if self.enemy_hp <= 0:
+            return {"error": "Fienden är redan besegrad."}
+        if abs(self.pos[0] - self.enemy_pos[0]) + abs(self.pos[1] - self.enemy_pos[1]) > 1:
+            return {"error": "För långt bort för närstrid."}
+        roll = random.randint(1, 20) + 4
+        if roll < self.enemy_ac:
+            return {"hit": False, "roll": roll, "enemy_hp": self.enemy_hp}
+        dmg = random.randint(1, 8) + 3
+        self.enemy_hp = max(0, self.enemy_hp - dmg)
+        return {"hit": True, "roll": roll, "dmg": dmg, "enemy_hp": self.enemy_hp}
+
+    def cast_spell(self, spell: str, target: str) -> dict:
+        if self.spell_slots <= 0:
+            return {"error": "Inga spell slots kvar."}
+        self.spell_slots -= 1
+        dmg = random.randint(1, 10)
+        self.enemy_hp = max(0, self.enemy_hp - dmg)
+        return {"spell": spell, "target": target, "dmg": dmg, "enemy_hp": self.enemy_hp}
+
+    def enemy_turn(self) -> dict:
+        if self.enemy_hp <= 0 or self.hp <= 0:
+            return {"status": "Striden är över."}
+        dist = abs(self.pos[0] - self.enemy_pos[0]) + abs(self.pos[1] - self.enemy_pos[1])
+        if dist > 1:
+            ex, ey = self.enemy_pos
+            px, py = self.pos
+            if ex != px:
+                ex += 1 if px > ex else -1
+            elif ey != py:
+                ey += 1 if py > ey else -1
+            self.enemy_pos = (ex, ey)
+            return {"action": "move", "enemy_pos": self.enemy_pos}
+        roll = random.randint(1, 20) + 4
+        if roll < self.ac:
+            return {"action": "attack", "hit": False, "roll": roll, "player_hp": self.hp}
+        dmg = random.randint(1, 6) + 2
+        self.hp = max(0, self.hp - dmg)
+        return {"action": "attack", "hit": True, "roll": roll, "dmg": dmg, "player_hp": self.hp}
+
+
+def roll_dice(notation: str) -> dict:
+    count, sides = map(int, notation.lower().split("d"))
+    rolls = [random.randint(1, sides) for _ in range(count)]
+    return {"notation": notation, "rolls": rolls, "total": sum(rolls)}
+
+
+TOOLS = [
+    {"type": "function", "function": {"name": "roll_dice", "description": "Rulla tärning, t.ex. 1d20", "parameters": {"type": "object", "properties": {"notation": {"type": "string"}}, "required": ["notation"]}}},
+    {"type": "function", "function": {"name": "move", "description": "Heltalskoordinater (x, y), t.ex. x=1, y=1 – aldrig platsnamn", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]}}},
+    {"type": "function", "function": {"name": "attack", "description": "Närstridsanfall", "parameters": {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]}}},
+    {"type": "function", "function": {"name": "cast_spell", "description": "Kasta besvärjelse", "parameters": {"type": "object", "properties": {"spell": {"type": "string"}, "target": {"type": "string"}}, "required": ["spell", "target"]}}},
+]
+
+
+def run_tool(name: str, args: dict, state: GameState) -> str:
+    try:
+        if name == "roll_dice":
+            res = roll_dice(str(args.get("notation", "1d20")))
+        elif name == "move":
+            x = int(args["x"])
+            y = int(args["y"])
+            res = state.move(x, y)
+        elif name == "attack":
+            res = state.attack(str(args.get("target", "enemy")))
+        elif name == "cast_spell":
+            res = state.cast_spell(
+                str(args.get("spell", "fire_bolt")),
+                str(args.get("target", "enemy")),
+            )
+        else:
+            res = {"error": f"Okänt verktyg: {name}"}
+    except (KeyError, TypeError, ValueError) as exc:
+        res = {"error": f"Ogiltiga argument för {name}: {exc}. Använd heltalskoordinater (x, y)."}
+    return json.dumps(res)
+
+
+# 5. Initiera seed, kampanj och state
+run_seed = random.randint(1, 1_000_000)
+campaign = build_dynamic_campaign(sagor, seed=run_seed)
+Path("sagor/campaign_run.json").parent.mkdir(parents=True, exist_ok=True)
+Path("sagor/campaign_run.json").write_text(
+    json.dumps({"seed": run_seed, "campaign": campaign}, ensure_ascii=False, indent=2),
+    encoding="utf-8",
+)
+state = GameState(campaign)
+
+# 6. D&D-loop (förslag som inspiration + fri inmatning)
+conversation_history: list[dict] = []
+pending_enemy_note: str | None = None
+
+print(f"=== Nordiska Sagor D&D (seed={run_seed}, Type 'quit' to exit) ===\n")
+user_input = "Starta ett äventyr i nordisk mytologi med hjältar och monster."
+
+while True:
+    preferred = state.storyline_data["saga_hint"]
+    hits = retrieve_saga(f"{preferred} {state.act_title} {user_input}", top_k=2, preferred_saga=preferred)
+    lore_block = "\n\n".join(
+        f"=== [{h['saga']}] {h['id']} (sim: {h['sim']:.3f}) ===\n{h['text']}"
+        for h in hits
+    )
+    retrieved = ", ".join(f"{h['saga']}:{h['id']} ({h['sim']:.3f})" for h in hits)
+    print(f"[Retrieved: {retrieved}]")
+
+    system_prompt = f"""Du är en Dungeon Master i en nordisk D&D-kampanj.
+Kapitel {state.chapter}/4: {state.chapter_data['title']}
+Storyline {state.chapter}{state.storyline}: {state.storyline_data['name']}
+Akt {state.act}/4: {state.act_title}
+
+Regler:
+- Ge 2-3 korta förslag på möjliga drag som inspiration.
+- Gör det tydligt att spelaren även kan välja helt fritt och skriva vad hen vill.
+- Använd verktyg (roll_dice, move, attack, cast_spell) när det passar; gissa aldrig utfall.
+- Avsluta alltid med exakt frågan: "Vad gör du?"
+
+Relevant saga-lore:
+{lore_block}"""
+
+    conversation_history.append({"role": "user", "content": user_input})
+    turn_msgs = [{"role": "system", "content": system_prompt}, *conversation_history[-4:]]
+    if pending_enemy_note:
+        turn_msgs.append({"role": "system", "content": pending_enemy_note})
+        pending_enemy_note = None
+
+    while True:
+        resp = client.chat.completions.create(model=CHAT_MODEL, messages=turn_msgs, tools=TOOLS, timeout=30.0)
+        msg = resp.choices[0].message
+        if not msg.tool_calls:
+            break
+        turn_msgs.append(msg.model_dump())
+        for call in msg.tool_calls:
+            try:
+                args = json.loads(call.function.arguments or "{}")
+            except Exception:
+                args = {}
+            result = run_tool(call.function.name, args, state)
+            turn_msgs.append({"role": "tool", "tool_call_id": call.id, "content": result})
+
+    reply = msg.content or ""
+    conversation_history.append({"role": "assistant", "content": reply})
+    print(f"\nDM [K{state.chapter}{state.storyline} Akt {state.act}/4 | HP {state.hp} | Pos {state.pos} | Enemy {state.enemy_hp}]: {reply}\n")
+
+    user_input = input("You: ").strip()
+    if user_input.lower() in {"quit", "exit"}:
+        print("Adventure ended!")
+        break
+
+    enemy_res = state.enemy_turn()
+    outcome_status = "fiende besegrad" if state.enemy_hp <= 0 else "fiende kvar"
+    pending_enemy_note = f"Fiendens motdrag: {json.dumps(enemy_res)} | Aktresultat: {outcome_status}"
+    if state.hp <= 0:
+        print("Du föll i strid!")
+        break
+
+    state.turn_in_act += 1
+    if state.turn_in_act >= 2 or state.enemy_hp <= 0:
+        state.turn_in_act = 0
+        nxt = state.advance_act()
+        if nxt is None:
+            print("Kampanjen är slutförd (alla 4 kapitel klara)!")
+            break
+        print(f"\n--- {nxt} ---\n")
