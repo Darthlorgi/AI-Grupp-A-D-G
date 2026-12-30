@@ -1,0 +1,37 @@
+[
+  {
+    "id": "beowulf_1",
+    "saga": "beowulf",
+    "text": "Beowulf reser till Heorot för att besegra trollet Grendel och senare Grendels mor i kärret."
+  },
+  {
+    "id": "sigurd_1",
+    "saga": "sigurd-drakdodaren",
+    "text": "Sigurd smider sitt svärd och möter draken som vaktar det förbannade guldet."
+  },
+  {
+    "id": "grette_1",
+    "saga": "grette-den-starke-och-glam-den-gruvlige",
+    "text": "Grette brottas med vålnaden Glåm i mörkret och bär en förbannelse efter striden."
+  },
+  {
+    "id": "tor_1",
+    "saga": "tors-kamp-med-jatten-hrungner",
+    "text": "Tor utmanar jätten Hrungner med Mjölner i en duell vid gränsstenen."
+  },
+  {
+    "id": "utgard_1",
+    "saga": "resan-till-utgardaloke",
+    "text": "I Utgårdaloke döljer illusioner och prövningar jättarnas verkliga makt."
+  },
+  {
+    "id": "fenris_1",
+    "saga": "fenrisulven-fjattras",
+    "text": "Gudarna försöker fjättra Fenrisulven med dvärgarnas bojor innan Ragnarök."
+  },
+  {
+    "id": "ragnarok_1",
+    "saga": "ragnarok",
+    "text": "Vid Ragnarök brakar världarna samman i en sista strid före en ny gryning."
+  }
+]
